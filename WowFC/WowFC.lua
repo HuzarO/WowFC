@@ -51,6 +51,11 @@ local function soundCVarPlan(mode)
         Sound_EnableEmoteSounds = "0",
         Sound_EnablePetSounds = "0",
     }
+    -- native music loops (/fc music loop native) play on the Music channel
+    if WowFCDB and WowFCDB.musicLoop == "native" then
+        plan.Sound_EnableMusic = "1"
+        plan.Sound_MusicVolume = "1.0"
+    end
     if mode == "cvar" then
         plan.Sound_EnableSFX = "1"
         plan.Sound_EnableDialog = "1"
@@ -280,8 +285,15 @@ function addon:OnInitialize()
         elseif msg:match("^music") then
             -- /fc music on|off: pre-rendered lossless music (tools/gen_music.lua)
             local mode = msg:match("^music%s+(%a+)$")
+            local loopMode = msg:match("^music%s+loop%s+(%a+)$")
             WowFCDB = WowFCDB or {}
-            if mode == "off" then
+            if loopMode == "native" or loopMode == "clock" then
+                WowFCDB.musicLoop = loopMode ~= "clock" and loopMode or nil
+                print("|cff00ff00WowFC|r: music loops = " .. loopMode ..
+                    " (native: WoW's PlayMusic loops the file without a seam, on the Music channel; clock: restarted" ..
+                    " by the addon). Takes effect when the game is started again.")
+                return
+            elseif mode == "off" then
                 WowFCDB.musicDisabled = true
                 if nes and nes.apu and nes.apu.music then nes.apu.music:stop(); nes.apu.music = nil end
             elseif mode == "on" then
@@ -601,6 +613,11 @@ function addon:MuteWoWSound()
         end
     end
     self:ApplyLowGraphics(true)
+    -- native music loops: hold the Music channel with silence (no zone music)
+    if WowFCDB.musicLoop == "native" and _G.APU and _G.WowFC_Music then
+        _G.APU.SoundBackend.playMusic(_G.WowFC_Music.SILENCE)
+        self._musicHeld = true
+    end
 end
 
 -- Lower WoW's own rendering cost while a game runs (/fc gfx on|off, default
@@ -659,6 +676,10 @@ end
 
 function addon:RestoreWoWSound()
     self:ApplyLowGraphics(false)
+    if self._musicHeld and _G.APU then
+        _G.APU.SoundBackend.stopMusic()
+        self._musicHeld = nil
+    end
     if nes and nes.apu then nes.apu:stopAll() end
     local saved = self._savedSoundCVars or (WowFCDB and WowFCDB.savedSoundCVars)
     if not saved then return end
@@ -1455,6 +1476,7 @@ function addon:ShowHelp()
     print("  |cffffff00/fc accuracy <fast|compat>|r  Emulation timing (compat = old, slower)")
     print("  |cffffff00/fc latency|r  WoW settings that add input lag")
     print("  |cffffff00/fc music <on|off>|r  Pre-rendered lossless music (where generated)")
+    print("  |cffffff00/fc music loop <native|clock>|r  How music loops (native = gapless, test)")
 end
 
 -- 事件注册

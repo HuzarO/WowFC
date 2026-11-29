@@ -82,6 +82,19 @@ function SoundBackend.stop(handle, fadeMs)
     pcall(fn, handle, fadeMs)
 end
 
+-- PlayMusic loops a file in the sound engine itself (gapless) on the Music
+-- channel until StopMusic or another PlayMusic
+function SoundBackend.playMusic(path)
+    local fn = _G.PlayMusic
+    if type(fn) ~= "function" then return false end
+    return pcall(fn, path)
+end
+
+function SoundBackend.stopMusic()
+    local fn = _G.StopMusic
+    if type(fn) == "function" then pcall(fn) end
+end
+
 function SoundBackend.setVolume(cvar, value)
     local fn = _G.SetCVar
     if type(fn) ~= "function" then return end

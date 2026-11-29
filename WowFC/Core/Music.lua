@@ -92,20 +92,55 @@ end
 -- starts when the current one ends by the clock, so loop seams stay tight
 -- even when the game runs slightly slower or faster than 60.1 fps. The
 -- frames only decide whether the game is still playing the song.
+-- Loops: "clock" (default) starts the loop file again with PlaySoundFile when
+-- the previous one has run out by the clock; "native" (/fc music loop native)
+-- hands the loop file to PlayMusic, which loops it inside the sound engine
+-- without a seam. The Music channel is then enabled while a game runs
+-- (WowFC.lua) and held with a silent file between songs so WoW's own zone
+-- music stays away.
+Music.SILENCE = "Interface\\AddOns\\WowFC\\Sound\\silence.wav"
+local function nativeLoops()
+    local db = _G.WowFCDB
+    return db and db.musicLoop == "native"
+end
+Music.nativeLoops = nativeLoops
+
 local function now()
     return (_G.GetTime and _G.GetTime()) or os.clock()
 end
 
 function Music:_play(file, seconds, nextFile, nextSeconds)
     if self.handle then self.backend.stop(self.handle, FADE_MS) end
+    self:_endNative()
+    if nativeLoops() and nextFile and file == nextFile then
+        -- starting right at the loop: the sound engine loops it
+        self.handle = nil
+        self.native = self.backend.playMusic and self.backend.playMusic(file)
+        self.nextFile = nil
+        return
+    end
     self.handle = self.backend.play(file, "Master")
     self.due = now() + (seconds or 0)
     self.nextFile, self.nextSeconds = nextFile, nextSeconds
 end
 
+-- back to the silent hold (native loops) so zone music does not come back
+function Music:_endNative()
+    if self.native then
+        self.native = false
+        if self.backend.playMusic then self.backend.playMusic(Music.SILENCE) end
+    end
+end
+
 -- start the queued loop file when the playing one has run out
 function Music:_schedule()
     if self.handle and self.nextFile and now() >= self.due - 0.008 then
+        if nativeLoops() and self.backend.playMusic then
+            -- the main file has run out: the engine loops the loop file
+            self.native = self.backend.playMusic(self.nextFile)
+            self.handle, self.nextFile = nil, nil
+            return
+        end
         self.handle = self.backend.play(self.nextFile, "Master")
         self.due = self.due + self.nextSeconds
     end
@@ -113,6 +148,7 @@ end
 
 function Music:stop()
     if self.handle then self.backend.stop(self.handle, FADE_MS) end
+    self:_endNative()
     self.handle = nil
     self.nextFile = nil
     self.track = nil
