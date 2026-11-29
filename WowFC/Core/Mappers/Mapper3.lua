@@ -73,8 +73,24 @@ function Mapper3:load(address)
     return self.rom.rom[off] or 0
 end
 
+-- PRG page tables for the CPU fast path (CPU:setPrgPage). PRG is fixed.
+function Mapper3:syncPrgPages(cpu)
+    local hi = self._prgSize <= 0x4000 and 0 or 0x4000
+    cpu:setPrgPage(0x8000, 0)
+    cpu:setPrgPage(0xA000, 0x2000)
+    cpu:setPrgPage(0xC000, hi)
+    cpu:setPrgPage(0xE000, hi + 0x2000)
+end
+
 function Mapper3:regLoad(address)  return self:load(address) end
 function Mapper3:regWrite(address, value) self:write(address, value) end
+
+-- TileRenderer: absolute CHR tile index at the start of each 1KB PPU slot (8 slots).
+function Mapper3:getChrTileMap(map)
+    local base = self._isChrRam and 0 or self._chrBank * 512
+    for slot = 0, 7 do map[slot] = base + slot * 64 end
+    return map
+end
 
 function Mapper3:loadVRAM(address)
     address = band(address, 0x3FFF)

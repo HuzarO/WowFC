@@ -75,8 +75,24 @@ function Mapper2:load(address)
     return self.rom.rom[self._prgLastBankOffset + (address - 0xC000)] or 0
 end
 
+-- PRG page tables for the CPU fast path (CPU:setPrgPage), same banking as load().
+-- Mapper71 inherits it (same _prgBank layout).
+function Mapper2:syncPrgPages(cpu)
+    local lo, hi = self._prgBank * 0x4000, self._prgLastBankOffset
+    cpu:setPrgPage(0x8000, lo)
+    cpu:setPrgPage(0xA000, lo + 0x2000)
+    cpu:setPrgPage(0xC000, hi)
+    cpu:setPrgPage(0xE000, hi + 0x2000)
+end
+
 function Mapper2:regLoad(address)  return self:load(address) end
 function Mapper2:regWrite(address, value) self:write(address, value) end
+
+-- TileRenderer: absolute CHR tile index at the start of each 1KB PPU slot (8 slots).
+function Mapper2:getChrTileMap(map)
+    for slot = 0, 7 do map[slot] = slot * 64 end
+    return map
+end
 
 function Mapper2:loadVRAM(address)
     address = band(address, 0x3FFF)

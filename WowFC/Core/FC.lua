@@ -90,27 +90,54 @@ function FC:reset()
 
     if self.mmap then
         self.mmap:reset()
+        self:_syncPrgPages()
     end
 
     self.frameCount = 0
     self.isRunning = false
     self._frameInProgress = false
+    self._nmiPending = false
+end
+
+-- Point the CPU's PRG page tables at the banks the mapper has mapped now.
+function FC:_syncPrgPages()
+    local mmap = self.mmap
+    if mmap and mmap.syncPrgPages and self.cpu._prgSrc then
+        mmap:syncPrgPages(self.cpu)
+    end
 end
 
 -- 加载 ROM
 function FC:loadROM(data)
     local success, err = pcall(function()
+        -- Power-on: a new game gets a fresh CPU, PPU and APU, so nothing of
+        -- the previous game is left (RAM, VRAM, PRG page tables, sound state,
+        -- raster records). Only the player's settings carry over.
+        local oldApu, noIdle = self.apu, self.cpu and self.cpu.noIdle
+        local soundOn = oldApu and oldApu.enabled
+        local volumeMode = oldApu and oldApu.volumeMode
+        if oldApu then oldApu:stopAll() end
+        self.cpu = CPU:new(self)
+        self.cpu.noIdle = noIdle
+        self.cpu.mmapWrite = function(address, value) self:memoryMapperWrite(address, value) end
+        self.cpu.mmapLoad = function(address) return self:memoryMapperLoad(address) end
+        self.ppu = PPU:new(self)
+        self.apu = APU:new(self)
+        if soundOn ~= nil then self.apu:setEnabled(soundOn) end
+        if volumeMode then self.apu:setVolumeMode(volumeMode) end
+        self.frameCount = 0
+        self._nmiPending, self._frameInProgress, self._pendingPresent = false, false, false
+
         self.rom = ROM:new(self)
         self.rom:load(data)
         self.mmap = self.rom:createMapper()
+        -- CPU 取指/ROM 读快速路径:PRG page tables (CPU:setPrgPage), pointed at
+        -- the new ROM before the reset reads its reset vector. Mappers
+        -- without syncPrgPages fall back to memoryMapperLoad for every read.
+        self.cpu:setPrgSource(self.rom.rom)
         self:reset()
         self:_detectSmb1Hack()
-        -- CPU 取指/ROM 读快速路径:换 ROM 时先清旧视图,只有支持的 mapper(NROM)
-        -- 重新铺设;bank 切换型 mapper 不提供 → 自动退回 memoryMapperLoad 慢路径。
-        self.cpu.prgDirect = nil
-        if self.mmap.buildCpuFastPath then
-            self.mmap:buildCpuFastPath(self.cpu)
-        end
+        self:_syncPrgPages()
     end)
 
     if not success then
@@ -182,9 +209,12 @@ function FC:memoryMapperWrite(address, value)
         end
 
     elseif address >= 0x8000 then
-        -- PRG ROM
-        if self.mmap then
-            self.mmap:write(address, value)
+        -- PRG ROM: mapper registers; a bank switch moves the PRG page tables
+        local mmap = self.mmap
+        if mmap then
+            mmap:write(address, value)
+            local sync = mmap.syncPrgPages
+            if sync then sync(mmap, self.cpu) end
         end
     end
 end
@@ -262,6 +292,10 @@ end
 
 local MAX_CYCLES_PER_BATCH = 100000
 local CYCLES_PER_FRAME = 29781  -- 约1帧的PPU周期数 (341*262/3)
+-- frame() runs until the PPU reaches vblank; the budget is only a safety
+-- limit, with one scanline of slack so rounding never ends a frame() call
+-- a few dots before line 241
+local FRAME_CYCLE_LIMIT = CYCLES_PER_FRAME + 114
 
 ----------------------------------------------------------------------------
 -- 性能分析:累计统计 frame() 各阶段耗时与指令数。
@@ -296,39 +330,40 @@ function FC:resetProfile()
     end
 end
 
-function FC:dumpProfile()
+function FC:dumpProfile(out)
+    out = out or print
     local p = self._prof
     if not p or p.frames == 0 then
-        print("|cffff0000WowFC|r: 无 profile 数据,先跑几秒再 /fc prof")
+        out("|cffff0000WowFC|r: 无 profile 数据,先跑几秒再 /fc prof")
         return
     end
     local n = p.frames
     local function avg(x) return x / n end
-    print(string.format("|cff00ff00=== WowFC Profile (frames=%d, calls=%d) ===|r",
+    out(string.format("|cff00ff00=== WowFC Profile (frames=%d, calls=%d) ===|r",
         n, p.frame_calls))
-    print(string.format("总 frame() 平均: %.2f ms/帧 (理论 60fps 上限 16.67 ms)",
+    out(string.format("总 frame() 平均: %.2f ms/帧 (理论 60fps 上限 16.67 ms)",
         avg(p.ms_total)))
-    print(string.format("  主循环   : %.2f ms (%.1f%%)  指令 %d/帧  cycles %d/帧",
+    out(string.format("  主循环   : %.2f ms (%.1f%%)  指令 %d/帧  cycles %d/帧",
         avg(p.ms_main_loop),
         avg(p.ms_main_loop) / avg(p.ms_total) * 100,
         math.floor(avg(p.instr_main)),
         math.floor(avg(p.cycles_main))))
-    print(string.format("  NMI handler: %.2f ms (%.1f%%)  指令 %d/帧",
+    out(string.format("  NMI handler: %.2f ms (%.1f%%)  指令 %d/帧",
         avg(p.ms_nmi),
         avg(p.ms_nmi) / avg(p.ms_total) * 100,
         math.floor(avg(p.instr_nmi))))
-    print(string.format("  PPU render : %.2f ms (%.1f%%)",
+    out(string.format("  PPU render : %.2f ms (%.1f%%)",
         avg(p.ms_render),
         avg(p.ms_render) / avg(p.ms_total) * 100))
-    print(string.format("  Present    : %.2f ms (%.1f%%)  (UltraRenderer.Render)",
+    out(string.format("  Present    : %.2f ms (%.1f%%)  (UltraRenderer.Render)",
         avg(p.ms_present),
         avg(p.ms_present) / avg(p.ms_total) * 100))
     local accounted = p.ms_main_loop + p.ms_nmi + p.ms_render + p.ms_present
-    print(string.format("  其它/开销 : %.2f ms (%.1f%%)",
+    out(string.format("  其它/开销 : %.2f ms (%.1f%%)",
         avg(p.ms_total - accounted),
         (p.ms_total - accounted) / p.ms_total * 100))
-    print(string.format("理论可达 FPS: %.1f", 1000 / avg(p.ms_total)))
-    print(string.format("|cffff8800NMI:|r 完成 %d / 超时 %d  |cffff8800帧跳过:|r skipN=%d %s",
+    out(string.format("理论可达 FPS: %.1f", 1000 / avg(p.ms_total)))
+    out(string.format("|cffff8800NMI:|r 完成 %d / 超时 %d  |cffff8800帧跳过:|r skipN=%d %s",
         p.nmi_completed, p.nmi_timeout,
         self._frameSkip or 1,
         self._frameSkipAuto and "(auto)" or "(manual)"))
@@ -340,9 +375,9 @@ function FC:dumpProfile()
         local skipped  = ds.framesSkipped
         local total    = rendered + skipped
         if total > 0 then
-            print(string.format("|cffff8800Render:|r 重画 %d / 跳过 %d (跳过率 %.1f%%)",
+            out(string.format("|cffff8800Render:|r 重画 %d / 跳过 %d (跳过率 %.1f%%)",
                 rendered, skipped, skipped / total * 100))
-            print(string.format("|cffff8800Dirty 来源:|r OAMDMA=%d OAMDATA=%d VRAM=%d State=%d",
+            out(string.format("|cffff8800Dirty 来源:|r OAMDMA=%d OAMDATA=%d VRAM=%d State=%d",
                 ds.dirtyFromOAMDMA, ds.dirtyFromOAMDATA,
                 ds.dirtyFromVRAM, ds.dirtyFromState))
         end
@@ -372,17 +407,50 @@ function FC:frame()
             self._frameInProgress = true
         end
 
+        -- NMI of the previous frame's vblank start (see frameEnded below)
+        -- naturalNMI (default): the CPU takes the NMI in the main loop below
+        -- (cpu.nmiRaised, set by the PPU at line 241), so the handler runs
+        -- while the PPU keeps going through the vblank lines and into the
+        -- next frame, like on the console. Handlers that wait for sprite-0
+        -- hit / a scanline / the next vblank now see it happen instead of
+        -- spinning up to the iteration limit with the PPU stopped.
+        -- Legacy (_processNMI, whole handler at once with the PPU frozen) is
+        -- kept for the SMB1 sprite-0 patch and as a fallback.
+        if self._nmiPending then
+            self._nmiPending = false
+            if self.naturalNMI == false or self._smb1HackEnabled then
+                local t_nmi_start = _profstop()
+                self:_processNMI()
+                prof.ms_nmi = prof.ms_nmi + (_profstop() - t_nmi_start)
+            end
+        end
+
         local cpu = self.cpu
         local ppu = self.ppu
         local cycleCount = 0
         local instr_count = 0
         local t_main_start = _profstop()
 
+        -- Fast path: CPU:run (Core/CPURun_Generated.lua) executes a batch up to
+        -- the instruction that crosses the end of the current PPU scanline, so
+        -- PPU events happen after exactly the same instruction as when stepping.
+        local fastCPU = self.useFastCPU ~= false and cpu.run ~= nil
+
         -- 执行足够完成一帧的周期
-        while cycleCount < CYCLES_PER_FRAME do
+        while cycleCount < FRAME_CYCLE_LIMIT do
             if cpu.cyclesToHalt == 0 then
-                local cycles = cpu:emulate()
-                instr_count = instr_count + 1
+                local cycles
+                if fastCPU then
+                    local budget = math.ceil((341 - ppu.curX) / 3)
+                    local left = FRAME_CYCLE_LIMIT - cycleCount
+                    if left < budget then budget = left end
+                    local n
+                    cycles, n = cpu:runLine(budget)
+                    instr_count = instr_count + n
+                else
+                    cycles = cpu:emulate()
+                    instr_count = instr_count + 1
+                end
                 cycleCount = cycleCount + cycles
 
                 -- 推进PPU
@@ -399,21 +467,32 @@ function FC:frame()
                 -- 游戏会跳出循环,所以逐行快进仍能省掉行内的空转 JMP。
                 if cpu._jmpSelfDetected then
                     cpu._jmpSelfDetected = false
-                    if ppu._perScanline then
+                    -- With IRQs enabled (I = 0) a mapper/APU IRQ may end the
+                    -- idle loop at any scanline: only skip to the line end.
+                    if ppu._perScanline or cpu.F_INTERRUPT == 0 then
                         -- 推进到本扫描线末(341 dots 边界),触发 endScanline 渲染该行
+                        -- (whole CPU cycles: the PPU moves 3 dots per cycle,
+                        -- so CPU and PPU time stay in step)
                         local toLineEnd = (341 - ppu.curX)
                         if toLineEnd > 0 then
-                            ppu:advanceDots(toLineEnd)
                             local consumed = math.ceil(toLineEnd / 3)
+                            ppu:advanceDots(consumed * 3)
                             cpu._cpuCycleBase = cpu._cpuCycleBase + consumed
                             cycleCount = cycleCount + consumed
                         end
                     else
-                        local remaining = CYCLES_PER_FRAME - cycleCount
-                        if remaining > 0 then
-                            ppu:advanceDots(remaining * 3)
-                            cycleCount = CYCLES_PER_FRAME
-                            cpu._cpuCycleBase = cpu._cpuCycleBase + remaining
+                        -- Skip exactly to the start of vblank (line 241, where
+                        -- the NMI comes), not by the frame's cycle budget,
+                        -- which can stop a few dots short of it and leave the
+                        -- frame unfinished in this call.
+                        local sl = ppu.scanline
+                        local lines = sl < 241 and (241 - sl) or (503 - sl)
+                        local dots = lines * 341 - ppu.curX
+                        if dots > 0 then
+                            local skip = math.ceil(dots / 3)
+                            ppu:advanceDots(skip * 3)
+                            cycleCount = cycleCount + skip
+                            cpu._cpuCycleBase = cpu._cpuCycleBase + skip
                         end
                     end
                 end
@@ -428,11 +507,12 @@ function FC:frame()
                     prof.instr_main  = prof.instr_main  + instr_count
                     prof.cycles_main = prof.cycles_main + cycleCount
 
-                    -- 在VBlank期间先处理NMI
-                    -- NMI处理程序会设置$2000/$2001/$2005等寄存器
-                    local t_nmi_start = _profstop()
-                    self:_processNMI()
-                    prof.ms_nmi = prof.ms_nmi + (_profstop() - t_nmi_start)
+                    -- The NMI handler runs at the start of the next frame() call
+                    -- (same emulated moment: vblank start, nothing runs in
+                    -- between), so a present between the calls shows VRAM as it
+                    -- was for the visible lines just emulated - the state that
+                    -- matches the per-line scroll records the tile renderer uses.
+                    self._nmiPending = true
 
                     -- 帧跳过:每 _frameSkip 帧才真正渲染 + present。
                     -- 跳过的帧仍走完整 NES 时间线(CPU/PPU/NMI 全跑),
@@ -576,6 +656,40 @@ function FC:_processNMI()
     local spr0HitCleared = false
     local maxIterations = 100000
 
+    -- Fast path: run the handler in batches (CPU:run) that stop at RTI (SP back
+    -- to the entry value), at a DMA halt, or at the two SMB1 sprite-0 loop
+    -- addresses, which are then patched exactly like the stepping loop below.
+    if self.useFastCPU ~= false and cpu.run then
+        local smb = self._smb1HackEnabled
+        local guard = 0
+        while instrCount < maxIterations and guard < maxIterations do
+            guard = guard + 1
+            if cpu.cyclesToHalt > 0 then
+                cpu._cpuCycleBase = cpu._cpuCycleBase + cpu.cyclesToHalt
+                cpu.cyclesToHalt = 0
+            end
+            local pc = cpu.REG_PC
+            if smb and not spr0HitCleared and pc == 0x813D then
+                ppu:setStatusFlag(SPR0, false)
+                ppu.hitSpr0 = false
+                cpu.REG_PC = 0x8144
+                spr0HitCleared = true
+            elseif smb and not spr0HitSet and pc == 0x8150 then
+                ppu:setStatusFlag(SPR0, true)
+                ppu.hitSpr0 = true
+                cpu.REG_PC = 0x8157
+                spr0HitSet = true
+            else
+                local stopA = (smb and not spr0HitCleared) and 0x813D or nil
+                local stopB = (smb and not spr0HitSet) and 0x8150 or nil
+                local _, n = cpu:run(1e9, maxIterations - instrCount, sp_at_entry, stopA, stopB)
+                instrCount = instrCount + n
+            end
+            if cpu.REG_SP >= sp_at_entry then break end
+        end
+        maxIterations = 0   -- skip the stepping loop
+    end
+
     for i = 1, maxIterations do
         if cpu.cyclesToHalt > 0 then
             cpu.cyclesToHalt = cpu.cyclesToHalt - 1
@@ -707,8 +821,8 @@ end
 -- 并算出真实 sprite 0 hit,可解锁少数依赖 mid-frame split / sprite0-hit 的游戏。
 -- 代价:每帧整屏逐行重画,约 2x 渲染开销。SMB1(_smb1HackEnabled)忽略此开关。
 function FC:setScanlineMode(on)
-    if self._smb1HackEnabled then
-        return false  -- SMB1 走专用整帧路径,不参与逐扫描线
+    if self._smb1HackEnabled or self.ppu._tileMode then
+        return false  -- SMB1 / tile renderer: whole-frame path only
     end
     self.ppu._perScanline = on and true or false
     return self.ppu._perScanline

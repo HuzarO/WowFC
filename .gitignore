@@ -8,3 +8,21 @@ ROMs/
 .vscode/
 *.nes
 *.bat
+
+# Tile renderer CHR atlases are derived from ROM graphics: generate locally
+WowFC/CHR/
+WowFC/Utils/CHRAtlas_Generated.lua
+WowFC_ROM_*/
+
+# DMC samples are rendered from game audio data: generate locally (tools/gen_dmc_samples.py)
+WowFC/Sound/dmc_*.wav
+WowFC/Utils/DMCMap_Generated.lua
+
+# Audio previews rendered from game audio (tools/apu_render.lua)
+audio_preview/
+
+# NSF music rips (tools/gen_music.lua reads them): material from the games
+nsf/
+
+# ROM copies prepared for NesNsfRipper (mapper 71 -> 2)
+nsf_input/

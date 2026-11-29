@@ -29,6 +29,20 @@ _G.WowFC_UltraRenderer = UltraRenderer
 -- 本地化字符串表
 local L = _G.WowFC_Locale or {}
 
+-- Whether the renderers composite offscreen (SetFlattensRenderLayers + SetIsFrameBuffer).
+-- On the WoW Forever client (interface 16001) the ~241 nested framebuffer frames
+-- hang the GPU (DXGI_ERROR_DEVICE_HUNG) as soon as the window is shown, so it is
+-- off there by default and stays on for retail (12.x+).
+-- Override with /fc framebuffer on|off (stored in WowFCDB.frameBuffer, needs /reload).
+function _G.WowFC_UseFrameBuffer()
+    local db = _G.WowFCDB
+    if db and db.frameBuffer ~= nil then
+        return db.frameBuffer and true or false
+    end
+    local tocVersion = GetBuildInfo and select(4, GetBuildInfo()) or 0
+    return (tocVersion or 0) >= 120000
+end
+
 local SCREEN_WIDTH = 256
 local SCREEN_HEIGHT = 240
 
@@ -49,6 +63,8 @@ function UltraRenderer:Create(parent, options)
     local scale = options.scale or 2
     local screenW = SCREEN_WIDTH * scale
     local screenH = SCREEN_HEIGHT * scale
+    -- Offscreen compositing is opt-in on some clients (see WowFC_UseFrameBuffer).
+    local useFB = _G.WowFC_UseFrameBuffer and _G.WowFC_UseFrameBuffer() or false
 
     local renderer = {
         scale = scale,
@@ -66,10 +82,10 @@ function UltraRenderer:Create(parent, options)
     renderer.frame = CreateFrame("Frame", nil, parent)
     renderer.frame:SetSize(screenW, screenH)
     renderer.frame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    if renderer.frame.SetFlattensRenderLayers then
+    if useFB and renderer.frame.SetFlattensRenderLayers then
         renderer.frame:SetFlattensRenderLayers(true)
     end
-    if renderer.frame.SetIsFrameBuffer then
+    if useFB and renderer.frame.SetIsFrameBuffer then
         renderer.frame:SetIsFrameBuffer(true)
     end
     renderer.frame:Show()
@@ -86,10 +102,10 @@ function UltraRenderer:Create(parent, options)
         local row = CreateFrame("Frame", nil, renderer.frame)
         row:SetSize(screenW, pixelH)
         row:SetPoint("TOPLEFT", renderer.frame, "TOPLEFT", 0, -y * pixelH)
-        if row.SetFlattensRenderLayers then
+        if useFB and row.SetFlattensRenderLayers then
             row:SetFlattensRenderLayers(true)
         end
-        if row.SetIsFrameBuffer then
+        if useFB and row.SetIsFrameBuffer then
             row:SetIsFrameBuffer(true)
         end
         renderer.rows[y] = row

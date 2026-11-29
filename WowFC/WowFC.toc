@@ -1,4 +1,4 @@
-## Interface: 120007
+## Interface: 120007, 16001
 ## Title: WowFC
 ## Title-zhCN: 魔兽世界FC模拟器
 ## Notes: FC/NES Emulator for World of Warcraft
@@ -17,13 +17,17 @@ Locales\jaJP.lua
 Utils\BitOps.lua
 Utils\Buffer.lua
 Utils\ROMData_Generated.lua
+Utils\CHRAtlas_Generated.lua
 Utils\APUToneMap_Generated.lua
+Utils\DMCMap_Generated.lua
 Utils\PaletteData_Generated.lua
 
 # Core
 Core\CPU.lua
+Core\CPURun_Generated.lua
 Core\PPU.lua
 Core\APU.lua
+Core\Music.lua
 Core\ROM.lua
 Core\Controller.lua
 Core\FC.lua
@@ -34,8 +38,10 @@ Core\Mappers\Mapper1.lua
 Core\Mappers\Mapper2.lua
 Core\Mappers\Mapper3.lua
 Core\Mappers\Mapper4.lua
+Core\Mappers\Mapper71.lua
 
 # Rendering
+TileRenderer.lua
 UltraRenderer.lua
 PaletteRenderer.lua
 Bench.lua
@@ -45,3 +51,4 @@ Keybinding.lua
 
 # Main
 WowFC.lua
+Jukebox.lua

@@ -28,19 +28,14 @@ function Mapper0:reset()
     -- NROM 不需要重置
 end
 
--- 为 CPU 构建 0x8000-0xFFFF 的 PRG 直读视图(扁平数组,以完整地址为下标)。
--- NROM 不做 bank 切换,PRG 加载后恒定,故视图一次铺好永久有效。
--- cpuLoad 命中此表即可跳过 nes:memoryMapperLoad + mmap:load 两层 method。
--- 镜像规则与 Mapper0:load 完全一致(16KB→&0x3FFF, 32KB→&0x7FFF),保证画面不变。
-function Mapper0:buildCpuFastPath(cpu)
-    local prg = self.rom and self.rom.rom
-    if not prg then return end
-    local mask = (self._prgSize and self._prgSize <= 0x4000) and 0x3FFF or 0x7FFF
-    local direct = {}
-    for a = 0x8000, 0xFFFF do
-        direct[a] = prg[band(a, mask)] or 0
-    end
-    cpu.prgDirect = direct
+-- PRG page tables for the CPU fast path (CPU:setPrgPage). NROM: 16 KB is
+-- mirrored at $8000 and $C000, 32 KB is mapped linearly. Same rule as load().
+function Mapper0:syncPrgPages(cpu)
+    local hi = (self._prgSize and self._prgSize <= 0x4000) and 0 or 0x4000
+    cpu:setPrgPage(0x8000, 0)
+    cpu:setPrgPage(0xA000, 0x2000)
+    cpu:setPrgPage(0xC000, hi)
+    cpu:setPrgPage(0xE000, hi + 0x2000)
 end
 
 function Mapper0:write(address, value)
@@ -74,6 +69,12 @@ end
 
 function Mapper0:regWrite(address, value)
     self:write(address, value)
+end
+
+-- TileRenderer: absolute CHR tile index at the start of each 1KB PPU slot (8 slots).
+function Mapper0:getChrTileMap(map)
+    for slot = 0, 7 do map[slot] = slot * 64 end
+    return map
 end
 
 function Mapper0:loadVRAM(address)

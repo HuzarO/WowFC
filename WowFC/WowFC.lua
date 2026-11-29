@@ -19,8 +19,6 @@ local function getAddonVersion()
 end
 local ADDON_VERSION = getAddonVersion()
 
--- 兼容旧命名和当前的 UltraRenderer 导出
-local RendererFactory = _G.WowFC_TileRenderer or _G.WowFC_UltraRenderer
 
 -- 常量
 local SCREEN_WIDTH = 256
@@ -39,13 +37,36 @@ local frameCount = 0
 local lastFrameTime = 0
 local frameTimer = nil
 
-local WOW_MUTE_CVARS = {
-    "Sound_EnableSFX",
-    "Sound_EnableMusic",
-    "Sound_EnableAmbience",
-    "Sound_EnableDialog",
-    "Sound_EnableErrorSpeech",
-}
+-- Sound CVars changed while the emulator runs (value false = only saved and
+-- restored, because the APU drives it every frame).
+-- "cvar" mode: the two NES pulse voices play on the SFX and Dialog channels
+-- and their volume CVars follow the NES volume, so those channels stay on;
+-- everything else WoW plays is muted. "fixed" mode: all voices on Master,
+-- every WoW channel muted (old behaviour).
+local function soundCVarPlan(mode)
+    local plan = {
+        Sound_EnableMusic = "0",
+        Sound_EnableAmbience = "0",
+        Sound_EnableErrorSpeech = "0",
+        Sound_EnableEmoteSounds = "0",
+        Sound_EnablePetSounds = "0",
+    }
+    -- native music loops (/fc music loop native) play on the Music channel
+    if WowFCDB and WowFCDB.musicLoop == "native" then
+        plan.Sound_EnableMusic = "1"
+        plan.Sound_MusicVolume = "1.0"
+    end
+    if mode == "cvar" then
+        plan.Sound_EnableSFX = "1"
+        plan.Sound_EnableDialog = "1"
+        plan.Sound_SFXVolume = false
+        plan.Sound_DialogVolume = false
+    else
+        plan.Sound_EnableSFX = "0"
+        plan.Sound_EnableDialog = "0"
+    end
+    return plan
+end
 
 -- 按键映射模块(Keybinding.lua)
 -- 提供:
@@ -73,6 +94,12 @@ function addon:OnInitialize()
     -- ADDON_LOADED 时 SavedVariables 已可读;此处规范化默认值,供新建 FC 实例回填。
     WowFCDB = WowFCDB or {}
     if WowFCDB.soundEnabled == nil then WowFCDB.soundEnabled = true end
+    -- sound CVars left changed by a crash / forced quit while a game was running
+    -- zone music switched off by the jukebox when WoW crashed / reloaded
+    if _G.WowFC_Jukebox then _G.WowFC_Jukebox.RestoreAfterCrash() end
+    if WowFCDB.savedSoundCVars or WowFCDB.savedGfxCVars or WowFCDB.savedLowLatency then
+        self:RestoreWoWSound()
+    end
 
     -- 创建主窗口
     self:CreateMainFrame()
@@ -83,9 +110,47 @@ function addon:OnInitialize()
     SLASH_WowFC3 = "/WowFC"
     SlashCmdList["WowFC"] = function(msg)
         msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if msg == "jukebox" then
+            if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Toggle() end
+            return
+        end
+        if msg == "soundprobe" then
+            -- (before "sound", which would take it)
+            self:SoundProbe()
+            return
+        end
         if msg == "prof" then
-            if nes then nes:dumpProfile() else print("|cffff0000WowFC|r: " .. (L["MSG_NO_ROM"] or "No ROM loaded")) end
+            if nes then
+                -- printed to chat and kept in WowFCDB.profLog, which WoW writes to
+                -- WTF\Account\<account>\SavedVariables\WowFC.lua on /reload or logout
+                local lines = {}
+                local function out(s)
+                    print(s)
+                    lines[#lines + 1] = (tostring(s):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+                end
+                nes:dumpProfile(out)
+                self:DumpTiming(out)
+                self:DumpAddonPerf(out)
+                out(string.format("settings: sync=%s gfx=%s sound=%s skip=%s fps=%.1f",
+                    WowFCDB and WowFCDB.syncMode or "auto",
+                    (WowFCDB and WowFCDB.gfxDisabled) and "off" or "on",
+                    WowFCDB and WowFCDB.soundMode or "cvar",
+                    tostring(nes._frameSkip or 1), GetFramerate and GetFramerate() or 0))
+                WowFCDB = WowFCDB or {}
+                WowFCDB.profLog = WowFCDB.profLog or {}
+                table.insert(WowFCDB.profLog, { time = date("%Y-%m-%d %H:%M:%S"), lines = lines })
+                while #WowFCDB.profLog > 20 do table.remove(WowFCDB.profLog, 1) end
+                print("|cff00ff00WowFC|r: profile saved (" .. #WowFCDB.profLog .. " in log); /reload writes it to SavedVariables\\WowFC.lua")
+            else
+                print("|cffff0000WowFC|r: " .. (L["MSG_NO_ROM"] or "No ROM loaded"))
+            end
         elseif msg == "profreset" then
+            if self._timing then
+                local t = self._timing
+                t.updates, t.synced, t.maxMs, t.sumMs, t.drops = 0, 0, 0, 0, 0
+                t.realTime, t.nesFrames, t.smbIntervals, t.smbSum, t.smbLast = 0, 0, 0, 0, nil
+                for k = 0, 4 do t.hist[k] = 0 end
+            end
             if nes then nes:resetProfile() print("|cff00ff00WowFC|r: " .. (L["MSG_PROFILE_RESET"] or "Profile reset")) end
         elseif msg:match("^skip%s") or msg == "skip" then
             local rest = msg:match("^skip%s+(.+)$")
@@ -117,6 +182,8 @@ function addon:OnInitialize()
             -- 用法 /fc bench [帧数] [回放遍数],默认 60 帧 × 10 遍。
             if not _G.WowFC_Bench then
                 print("|cffff0000WowFC|r: " .. (L["MSG_BENCH_NOT_LOADED"] or "Bench module not loaded"))
+            elseif nes and nes.ppu and nes.ppu._tileMode then
+                print("|cffff8800WowFC|r: bench compares the pixel renderers; not available in tile mode")
             elseif not isRunning or not nes then
                 print("|cffff8800WowFC|r: " .. (L["MSG_BENCH_NEED_ROM"] or "Please load and run a ROM first (benchmark needs real frames)"))
             else
@@ -124,6 +191,11 @@ function addon:OnInitialize()
                 if not f then f = msg:match("^bench%s+(%d+)$") end
                 _G.WowFC_Bench:Start(tonumber(f) or 60, tonumber(r) or 3)
             end
+        elseif msg:match("^textest") then
+            -- 诊断:显示 N 个 2x2 纹理 4 秒,找出客户端能同时绘制的纹理上限
+            -- /fc textest <n> [fb]:fb = 仅外层容器开 framebuffer(不嵌套)
+            local n, mode = msg:match("^textest%s+(%d+)%s*(%a*)$")
+            self:RunTextureTest(tonumber(n) or 10000, mode == "fb")
         elseif msg:match("^scanline") then
             local rest = msg:match("^scanline%s+(%S+)$")
             if not nes then
@@ -146,7 +218,20 @@ function addon:OnInitialize()
         elseif msg:match("^sound") then
             -- 声音总开关:/fc sound on|off,委托 APU:setEnabled
             local rest = msg:match("^sound%s+(%S+)$")
-            if not nes then
+            local modeArg = msg:match("^sound%s+mode%s*(%a*)$")
+            if modeArg then
+                -- /fc sound mode cvar|fixed: how NES volume reaches WoW (see Core/APU.lua)
+                WowFCDB = WowFCDB or {}
+                if modeArg == "cvar" or modeArg == "fixed" then
+                    local wasMuted = self._savedSoundCVars ~= nil
+                    if wasMuted then self:RestoreWoWSound() end
+                    WowFCDB.soundMode = modeArg
+                    if nes then nes.apu:setVolumeMode(modeArg) end
+                    if wasMuted then self:MuteWoWSound() end
+                end
+                print("|cff00ff00WowFC|r: sound mode = " .. (WowFCDB.soundMode or "cvar") ..
+                    " (cvar: real NES volume via SFX/Dialog channels; fixed: Master only). Usage: /fc sound mode <cvar|fixed>")
+            elseif not nes then
                 print("|cffff0000WowFC|r: " .. (L["MSG_NO_ROM"] or "No ROM loaded"))
             elseif rest == "on" then
                 WowFCDB = WowFCDB or {}
@@ -175,6 +260,101 @@ function addon:OnInitialize()
                 print("|cff00ff00WowFC|r: " .. (L["MSG_BOOST_ON"] or "Performance boost enabled"))
                 if isRunning then self:ApplyPerfCVars(true) end
             end
+        elseif msg:match("^framebuffer") then
+            -- 离屏合成开关(WoW Forever 默认关闭,开启会导致 GPU 挂起);需 /reload 生效
+            local rest = msg:match("^framebuffer%s+(%S+)$")
+            WowFCDB = WowFCDB or {}
+            if rest == "on" or rest == "off" then
+                WowFCDB.frameBuffer = (rest == "on")
+                print("|cff00ff00WowFC|r: framebuffer = " .. rest .. " (/reload)")
+            elseif rest == "default" then
+                WowFCDB.frameBuffer = nil
+                print("|cff00ff00WowFC|r: framebuffer = default (/reload)")
+            else
+                local cur = _G.WowFC_UseFrameBuffer and _G.WowFC_UseFrameBuffer()
+                print("|cffff8800WowFC|r: framebuffer = " .. (cur and "on" or "off") ..
+                    ". Usage: /fc framebuffer <on|off|default>")
+            end
+        elseif msg == "dmc" then
+            -- DMC samples (drums/voices) the game used but which are not rendered yet
+            local n = 0
+            for _ in pairs(WowFCDB and WowFCDB.dmcMissing or {}) do n = n + 1 end
+            print(string.format("|cff00ff00WowFC|r: %d DMC sample(s) waiting to be rendered. After /reload run: python tools/gen_dmc_samples.py --saved <WTF\\Account\\...\\SavedVariables\\WowFC.lua>", n))
+        elseif msg:match("^gfx") then
+            -- /fc gfx on|off: lower WoW's render scale while a game runs
+            local mode = msg:match("^gfx%s+(%a+)$")
+            WowFCDB = WowFCDB or {}
+            if mode == "off" then
+                WowFCDB.gfxDisabled = true
+                self:ApplyLowGraphics(false)
+            elseif mode == "on" then
+                WowFCDB.gfxDisabled = nil
+                if isRunning then self:ApplyLowGraphics(true) end
+            end
+            print("|cff00ff00WowFC|r: gfx = " .. (WowFCDB.gfxDisabled and "off" or "on") ..
+                " (on: WoW render scale 50% while a game runs, restored afterwards). Usage: /fc gfx <on|off>")
+        elseif msg:match("^music") then
+            -- /fc music on|off: pre-rendered lossless music (tools/gen_music.lua)
+            local mode = msg:match("^music%s+(%a+)$")
+            local loopMode = msg:match("^music%s+loop%s+(%a+)$")
+            WowFCDB = WowFCDB or {}
+            if loopMode == "native" or loopMode == "clock" then
+                WowFCDB.musicLoop = loopMode ~= "clock" and loopMode or nil
+                print("|cff00ff00WowFC|r: music loops = " .. loopMode ..
+                    " (native: WoW's PlayMusic loops the file without a seam, on the Music channel; clock: restarted" ..
+                    " by the addon). Takes effect when the game is started again.")
+                return
+            elseif mode == "off" then
+                WowFCDB.musicDisabled = true
+                if nes and nes.apu and nes.apu.music then nes.apu.music:stop(); nes.apu.music = nil end
+            elseif mode == "on" then
+                WowFCDB.musicDisabled = nil
+                if nes and nes.apu and self._currentROM and _G.WowFC_Music then
+                    _G.WowFC_Music.attach(nes.apu, self._currentROM)
+                end
+            end
+            local m = nes and nes.apu and nes.apu.music
+            print("|cff00ff00WowFC|r: music = " .. (WowFCDB.musicDisabled and "off" or "on") ..
+                (m and string.format(" (%d pre-rendered songs for this game%s)", #m.tracks,
+                    m.track and (", playing: " .. tostring(m.track.name)) or "") or " (no pre-rendered music for this game)") ..
+                ". Usage: /fc music <on|off>")
+        elseif msg == "latency" then
+            -- /fc latency: WoW settings that add input lag
+            local function cv(n) local ok, v = pcall(GetCVar, n); return ok and v or "?" end
+            local llm = { ["0"] = "auto", ["1"] = "disabled", ["2"] = "built-in", ["3"] = "NVIDIA Reflex",
+                ["4"] = "Reflex + Boost", ["5"] = "Intel XeLL" }
+            print(string.format("|cff00ff00WowFC latency|r: V-Sync %s, triple buffering %s, Low Latency Mode %s%s",
+                cv("vsync") == "1" and "|cffff8800on|r" or "off",
+                cv("gxMaxFrameLatency") == "3" and "|cffff8800on|r" or "off",
+                llm[cv("LowLatencyMode")] or cv("LowLatencyMode"),
+                WowFCDB and WowFCDB.savedLowLatency and " (set by WowFC while playing)" or ""))
+            print("  Lowest input lag: Graphics > Vertical Sync off, Advanced > Triple Buffering off," ..
+                " Low Latency Mode Built-in or Reflex. The NES itself shows input 1 frame later (same as the console).")
+        elseif msg:match("^accuracy") then
+            -- /fc accuracy fast|compat: fast = NMI taken in the main loop with
+            -- the PPU running + idle-loop skipping; compat = the old timing
+            -- (NMI handler run at once, no idle skipping), in case a game
+            -- misbehaves with fast.
+            local mode = msg:match("^accuracy%s+(%a+)$")
+            WowFCDB = WowFCDB or {}
+            if mode == "compat" then
+                WowFCDB.compatTiming = true
+            elseif mode == "fast" then
+                WowFCDB.compatTiming = nil
+            end
+            self:ApplyTimingMode()
+            print("|cff00ff00WowFC|r: accuracy = " .. (WowFCDB.compatTiming and "compat" or "fast") ..
+                " (fast: idle loops skipped, NMI with PPU timing; compat: old timing, slower). Usage: /fc accuracy <fast|compat>")
+        elseif msg:match("^sync") then
+            -- /fc sync auto|display|off: how NES frames are paced against WoW frames
+            local mode = msg:match("^sync%s+(%a+)$")
+            WowFCDB = WowFCDB or {}
+            if mode == "auto" or mode == "display" or mode == "off" then
+                WowFCDB.syncMode = mode
+            end
+            print("|cff00ff00WowFC|r: sync = " .. (WowFCDB.syncMode or "auto") ..
+                " (auto: lock to the display at ~60 fps; display: 1 NES frame per WoW frame at 38-66 fps," ..
+                " smooth but the game runs at WoW's fps; off: fixed 60 Hz timing). Usage: /fc sync <auto|display|off>")
         elseif msg == "help" then
             self:ShowHelp()
         else
@@ -233,17 +413,9 @@ function addon:CreateMainFrame()
     ScreenContainer.bg:SetAllPoints()
     ScreenContainer.bg:SetColorTexture(0, 0, 0)
 
-    -- 创建渲染器。由渲染器直接按 SCALE 输出，避免容器再次缩放导致布局错位。
-    if RendererFactory and RendererFactory.Create then
-        renderer = RendererFactory:Create(ScreenContainer, {
-            scale = SCALE,
-            targetFps = 30,
-        })
-    else
-        renderer = nil
-        MainFrame.statusText:SetText(L["STATUS_RENDERER_FAIL"] or "Renderer failed to load")
-        print("|cffff0000WowFC|r: " .. (L["MSG_RENDERER_NOT_FOUND"] or "Renderer module not found; please check that UltraRenderer.lua is loaded"))
-    end
+    -- The renderer is created lazily per ROM in addon:SelectRenderer(), so the
+    -- 61,440-texture pixel renderer is never built on clients that cannot show it.
+    renderer = nil
 
     -- 按钮区域
     local buttonY = -SCREEN_HEIGHT * SCALE - 65
@@ -376,6 +548,54 @@ function addon:CreateMainFrame()
     end)
 end
 
+-- Diagnostic for clients that stop drawing the whole UI when too many textures are
+-- visible (seen on WoW Forever with the 61,440-texture renderer). Shows n 2x2
+-- color textures laid out like the renderer (rows of 256) for 4 seconds, then hides
+-- them again so the UI always comes back. Usage: /fc textest <n> [fb]
+-- With "fb" only the outer container is a framebuffer (no nesting), to see
+-- whether offscreen compositing gets around the visible-texture cap.
+function addon:RunTextureTest(n, useFB)
+    local ROW = 256
+    local rows = math.max(1, math.min(240, math.ceil(n / ROW)))
+    local f = self._texTest
+    if not f then
+        f = CreateFrame("Frame", nil, UIParent)
+        f:SetSize(ROW * 2, 240 * 2)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("HIGH")
+        f.rows = {}
+        self._texTest = f
+    end
+    if f.timer then f.timer:Cancel() end
+    for y = 0, rows - 1 do
+        if not f.rows[y] then
+            local row = CreateFrame("Frame", nil, f)
+            row:SetSize(ROW * 2, 2)
+            row:SetPoint("TOPLEFT", f, "TOPLEFT", 0, -y * 2)
+            for x = 0, ROW - 1 do
+                local tex = row:CreateTexture(nil, "ARTWORK")
+                tex:SetSize(2, 2)
+                tex:SetPoint("TOPLEFT", row, "TOPLEFT", x * 2, 0)
+                tex:SetColorTexture((x % 8) / 8, (y % 8) / 8, 0.5)
+            end
+            f.rows[y] = row
+        end
+    end
+    for y, row in pairs(f.rows) do row:SetShown(y < rows) end
+    if f.SetIsFrameBuffer then
+        f:SetFlattensRenderLayers(useFB and true or false)
+        f:SetIsFrameBuffer(useFB and true or false)
+    end
+    print(string.format("|cff00ff00WowFC|r: textest %d textures%s for 4 s",
+        rows * ROW, useFB and " (framebuffer)" or ""))
+    f:Show()
+    f.timer = C_Timer.NewTimer(4, function()
+        f:Hide()
+        f.timer = nil
+        print(string.format("|cff00ff00WowFC|r: textest %d done", rows * ROW))
+    end)
+end
+
 -- 显示/隐藏窗口
 function addon:ToggleFrame()
     if MainFrame:IsShown() then
@@ -388,29 +608,101 @@ end
 -- ROM 文件列表
 function addon:MuteWoWSound()
     if not (GetCVar and SetCVar) then return end
+    WowFCDB = WowFCDB or {}
+    local plan = soundCVarPlan(WowFCDB.soundMode or "cvar")
     if not self._savedSoundCVars then
         self._savedSoundCVars = {}
-        for _, name in ipairs(WOW_MUTE_CVARS) do
+        for name in pairs(plan) do
             self._savedSoundCVars[name] = GetCVar(name)
         end
+        -- persisted so a crash / forced quit can be undone at the next login
+        WowFCDB.savedSoundCVars = self._savedSoundCVars
     end
-    for _, name in ipairs(WOW_MUTE_CVARS) do
-        if self._savedSoundCVars[name] ~= nil then
-            SetCVar(name, "0")
+    for name, value in pairs(plan) do
+        if value and self._savedSoundCVars[name] ~= nil then
+            SetCVar(name, value)
         end
+    end
+    self:ApplyLowGraphics(true)
+    -- native music loops: hold the Music channel with silence (no zone music)
+    if WowFCDB.musicLoop == "native" and _G.APU and _G.WowFC_Music then
+        _G.APU.SoundBackend.playMusic(_G.WowFC_Music.SILENCE)
+        self._musicHeld = true
+    end
+end
+
+-- Lower WoW's own rendering cost while a game runs (/fc gfx on|off, default
+-- on): the world is mostly hidden behind the emulator window anyway, and at
+-- 4K the render scale is what costs the most GPU time. Saved values are
+-- restored with the sound settings (pause / close / logout) and, after a
+-- crash, at the next login.
+local LOW_GFX = { RenderScale = 0.5 }
+
+-- Input lag: while a game runs, WoW's Low Latency Mode "Disabled" (1) is
+-- switched to "Built-in" (2), which shortens the CPU->GPU frame queue.
+-- Auto-detect (0) and NVIDIA Reflex / Intel XeLL (3-5) are left as they are.
+-- Saved in WowFCDB so a crash still restores it at the next login.
+function addon:ApplyLowLatency(enable)
+    if not (GetCVar and SetCVar) then return end
+    WowFCDB = WowFCDB or {}
+    if enable then
+        if WowFCDB.savedLowLatency then return end
+        if GetCVar("LowLatencyMode") == "1" then
+            WowFCDB.savedLowLatency = "1"
+            pcall(SetCVar, "LowLatencyMode", "2")
+        end
+    elseif WowFCDB.savedLowLatency then
+        pcall(SetCVar, "LowLatencyMode", WowFCDB.savedLowLatency)
+        WowFCDB.savedLowLatency = nil
+    end
+end
+
+function addon:ApplyLowGraphics(enable)
+    if not (GetCVar and SetCVar) then return end
+    WowFCDB = WowFCDB or {}
+    self:ApplyLowLatency(enable)
+    if enable then
+        if WowFCDB.gfxDisabled or WowFCDB.savedGfxCVars then return end
+        local saved = {}
+        for name in pairs(LOW_GFX) do saved[name] = GetCVar(name) end
+        WowFCDB.savedGfxCVars = saved
+        for name, value in pairs(LOW_GFX) do
+            if name == "RenderScale" and GetMinRenderScale then
+                value = math.max(value, GetMinRenderScale() or value)
+            end
+            local current = tonumber(saved[name])
+            if current and current > value then
+                SetCVar(name, tostring(value))
+            end
+        end
+    else
+        local saved = WowFCDB.savedGfxCVars
+        if not saved then return end
+        for name, value in pairs(saved) do
+            if value ~= nil then SetCVar(name, value) end
+        end
+        WowFCDB.savedGfxCVars = nil
     end
 end
 
 function addon:RestoreWoWSound()
-    if not self._savedSoundCVars then return end
+    self:ApplyLowGraphics(false)
+    if self._musicHeld and _G.APU then
+        _G.APU.SoundBackend.stopMusic()
+        self._musicHeld = nil
+    end
+    if nes and nes.apu then nes.apu:stopAll() end
+    local saved = self._savedSoundCVars or (WowFCDB and WowFCDB.savedSoundCVars)
+    if not saved then return end
     if SetCVar then
-        for name, value in pairs(self._savedSoundCVars) do
+        for name, value in pairs(saved) do
             if value ~= nil then
                 SetCVar(name, value)
             end
         end
     end
     self._savedSoundCVars = nil
+    if WowFCDB then WowFCDB.savedSoundCVars = nil end
 end
 
 local ROM_LIST = {}
@@ -418,14 +710,21 @@ local ROM_LIST = {}
 -- 扫描 ROMs
 function addon:ScanROMs()
     ROM_LIST = {}
-    
-    -- 从预加载数据中查找
-    if _G.WowFC_ROM_DATA then
-        for filename, _ in pairs(_G.WowFC_ROM_DATA) do
-            table.insert(ROM_LIST, filename)
+    local seen = {}
+
+    -- ROMs in load-on-demand addons (index from ROMData_Generated.lua) and any
+    -- ROM data already loaded
+    for _, source in ipairs({ _G.WowFC_ROM_INDEX or {}, _G.WowFC_ROM_DATA or {} }) do
+        for filename in pairs(source) do
+            if not seen[filename] then
+                seen[filename] = true
+                table.insert(ROM_LIST, filename)
+            end
         end
     end
-    
+    -- menu order by the clean title (WowFC_ROM_TITLES from the converter)
+    table.sort(ROM_LIST, function(a, b) return addon:RomTitle(a):lower() < addon:RomTitle(b):lower() end)
+
     -- 从SavedVariables查找
     if WowFCDB and WowFCDB.roms then
         for filename, _ in pairs(WowFCDB.roms) do
@@ -448,6 +747,15 @@ function addon:ScanROMs()
     end
     
     return ROM_LIST
+end
+
+-- Game title for the menu: clean title from the converter, else the file
+-- name without extension and (region)/[tag] parts.
+function addon:RomTitle(filename)
+    local t = _G.WowFC_ROM_TITLES and _G.WowFC_ROM_TITLES[filename]
+    if t then return t end
+    t = filename:gsub("%.[Nn][Ee][Ss]$", ""):gsub("%s*%b()", ""):gsub("%s*%b[]", "")
+    return t ~= "" and t or filename
 end
 
 -- ROM选择器
@@ -541,7 +849,7 @@ function addon:ShowROMLoader()
             local row = math.floor((i - 1) / COLS)
             btn:ClearAllPoints()
             btn:SetPoint("TOPLEFT", content, "TOPLEFT", col * (BTN_W + GAP_X), -row * (BTN_H + GAP_Y))
-            btn:SetText(rom)
+            btn:SetText(addon:RomTitle(rom))
             btn:SetScript("OnClick", function()
                 ROMSelectorFrame:Hide()
                 addon:LoadROMFromFile(rom)
@@ -549,7 +857,8 @@ function addon:ShowROMLoader()
             -- tooltip 显示完整文件名,避免按钮内文字被截断时看不全
             btn:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:SetText(rom, 1, 1, 1)
+                GameTooltip:SetText(addon:RomTitle(rom), 1, 1, 1)
+                GameTooltip:AddLine(rom, 0.7, 0.7, 0.7)
                 GameTooltip:Show()
             end)
             btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -566,7 +875,16 @@ function addon:ShowROMLoader()
     -- 关闭按钮
     local closeBtn = CreateFrame("Button", nil, ROMSelectorFrame, "UIPanelButtonTemplate")
     closeBtn:SetSize(80, 22)
-    closeBtn:SetPoint("BOTTOM", ROMSelectorFrame, "BOTTOM", 0, 15)
+    closeBtn:SetPoint("BOTTOM", ROMSelectorFrame, "BOTTOM", 45, 15)
+
+    -- music of the games without playing them (Jukebox.lua)
+    local jukeBtn = CreateFrame("Button", nil, ROMSelectorFrame, "UIPanelButtonTemplate")
+    jukeBtn:SetSize(80, 22)
+    jukeBtn:SetPoint("RIGHT", closeBtn, "LEFT", -10, 0)
+    jukeBtn:SetText(L["BTN_JUKEBOX"] or "Jukebox")
+    jukeBtn:SetScript("OnClick", function()
+        if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Show() end
+    end)
     closeBtn:SetText(L["BTN_CLOSE"] or "Close")
     closeBtn:SetScript("OnClick", function()
         ROMSelectorFrame:Hide()
@@ -575,9 +893,17 @@ function addon:ShowROMLoader()
     ROMSelectorFrame:Show()
 end
 
+-- /fc accuracy: emulation timing mode (see the command)
+function addon:ApplyTimingMode()
+    if not nes then return end
+    local compat = WowFCDB and WowFCDB.compatTiming
+    nes.naturalNMI = not compat
+    nes.cpu.noIdle = compat and true or nil
+end
+
 -- 从文件加载 ROM
 function addon:LoadROMFromFile(filename)
-    MainFrame.statusText:SetText((L["STATUS_LOADING"] or "Loading: ") .. filename)
+    MainFrame.statusText:SetText((L["STATUS_LOADING"] or "Loading: ") .. self:RomTitle(filename))
 
     -- 创建 FC 实例
     if not nes then
@@ -597,7 +923,9 @@ function addon:LoadROMFromFile(filename)
         WowFCDB = WowFCDB or {}
         if WowFCDB.soundEnabled == nil then WowFCDB.soundEnabled = true end
         nes.apu:setEnabled(WowFCDB.soundEnabled)
+        nes.apu:setVolumeMode(WowFCDB.soundMode or "cvar")
     end
+    self:ApplyTimingMode()
 
     -- 读取 ROM 文件
     local romData = self:ReadROMFile(filename)
@@ -613,9 +941,26 @@ function addon:LoadROMFromFile(filename)
         return nes:loadROM(romData)
     end)
 
+    local rendererOk, rendererErr = true, nil
     if success and err then
-        MainFrame.statusText:SetText((L["STATUS_LOADED"] or "Loaded: ") .. filename)
-        print("|cff00ff00WowFC|r: " .. (L["STATUS_LOADED"] or "Loaded: ") .. filename .. ", " .. (L["MSG_HAVE_FUN"] or "Have fun!"))
+        rendererOk, rendererErr = self:SelectRenderer(filename)
+        -- pre-rendered lossless music (MusicData.lua in the ROM's addon), if any
+        self._currentROM = filename
+        if _G.WowFC_Music and not (WowFCDB and WowFCDB.musicDisabled) then
+            _G.WowFC_Music.attach(nes.apu, filename)
+        elseif nes.apu.music then
+            nes.apu.music:stop()
+            nes.apu.music = nil
+        end
+    end
+
+    if success and err and not rendererOk then
+        isRunning = false
+        MainFrame.statusText:SetText(L["STATUS_RENDERER_FAIL"] or "Renderer failed to load")
+        print("|cffff0000WowFC|r: " .. filename .. ": " .. tostring(rendererErr))
+    elseif success and err then
+        MainFrame.statusText:SetText((L["STATUS_LOADED"] or "Loaded: ") .. self:RomTitle(filename))
+        print("|cff00ff00WowFC|r: " .. (L["STATUS_LOADED"] or "Loaded: ") .. self:RomTitle(filename) .. ", " .. (L["MSG_HAVE_FUN"] or "Have fun!"))
 
         isRunning = true
         MainFrame.pauseBtn:SetText(L["BTN_PAUSE"] or "Pause")
@@ -632,8 +977,76 @@ function addon:LoadROMFromFile(filename)
     end
 end
 
+-- Pick the renderer for the ROM that nes just loaded.
+-- Tile renderer (CHR atlas, ~3k textures) when the ROM has an atlas and the
+-- mapper exposes its CHR bank map; otherwise the pixel renderer (61,440
+-- textures), which only works where framebuffer compositing is on (retail).
+-- Returns true, or false + reason.
+function addon:SelectRenderer(filename)
+    local TR = _G.WowFC_TileRenderer
+    local atlas, why
+    if TR then
+        atlas, why = TR:GetAtlas(filename, nes)
+    else
+        why = "TileRenderer.lua not loaded"
+    end
+
+    if atlas then
+        -- CHR-RAM games use the "quad" renderer (12 textures per tile, decoded
+        -- from video memory), CHR-ROM games the per-ROM atlas one; one instance each
+        local quad = atlas.kind == "quad"
+        local field = quad and "_quadRenderer" or "_tileRenderer"
+        if not self[field] then
+            self[field] = TR:Create(ScreenContainer, { scale = SCALE, quad = quad })
+        end
+        local tr = self[field]
+        local ok, err = tr:SetAtlas(atlas)
+        if ok then
+            for _, other in ipairs({ "_pixelRenderer", "_tileRenderer", "_quadRenderer" }) do
+                if other ~= field and self[other] then self[other]:Hide() end
+            end
+            tr:Show()
+            renderer = tr
+            nes.ppu._tileMode = true
+            nes.ppu._perScanline = false
+            return true
+        end
+        why = err
+    end
+
+    nes.ppu._tileMode = false
+    if not (_G.WowFC_UseFrameBuffer and _G.WowFC_UseFrameBuffer()) then
+        return false, "tile renderer unavailable (" .. tostring(why) ..
+            "); the pixel renderer needs too many textures for this client"
+    end
+    if not self._pixelRenderer then
+        local UR = _G.WowFC_UltraRenderer
+        if not UR then return false, "UltraRenderer.lua not loaded" end
+        self._pixelRenderer = UR:Create(ScreenContainer, { scale = SCALE, targetFps = 30 })
+    end
+    if self._tileRenderer then self._tileRenderer:Hide() end
+    if self._quadRenderer then self._quadRenderer:Hide() end
+    self._pixelRenderer:Show()
+    renderer = self._pixelRenderer
+    print("|cffff8800WowFC|r: tile renderer unavailable (" .. tostring(why) .. "), using pixel renderer")
+    return true
+end
+
 -- 读取 ROM 文件
 function addon:ReadROMFile(filename)
+    -- ROMs live in load-on-demand addons (AddOns\WowFC_ROM_<name>, written by
+    -- tools/convert_roms.py); load the one for this game the first time.
+    local lod = _G.WowFC_ROM_INDEX and _G.WowFC_ROM_INDEX[filename]
+    if lod and not (_G.WowFC_ROM_DATA and _G.WowFC_ROM_DATA[filename]) then
+        local load = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
+        local ok, reason
+        if load then ok, reason = load(lod) end
+        if not ok then
+            print("|cffff0000WowFC|r: cannot load " .. lod .. " (" .. tostring(reason) ..
+                "). Make sure it is installed and enabled in the AddOns list; new ones need a full WoW restart.")
+        end
+    end
+
     -- 优先使用预加载数据(addon 自带 ROM)
     if _G.WowFC_ROM_DATA and _G.WowFC_ROM_DATA[filename] then
         local data = _G.WowFC_ROM_DATA[filename]
@@ -666,6 +1079,11 @@ function addon:RenderDebugFrame()
 end
 
 -- 开始/暂停
+-- true while a game runs in the emulator (Jukebox pauses it before playing)
+function addon:IsGameRunning()
+    return isRunning and true or false
+end
+
 function addon:PauseGame()
     if not isRunning then
         self:RestoreWoWSound()
@@ -719,6 +1137,8 @@ end
 -- 配合固定时间步进(fixed timestep)既不会让 NES 跑太快,也能在 WoW 高帧率时追帧。
 function addon:StartGameLoop()
     self:StopGameLoop()
+    -- the jukebox restores WoW's music setting before the game saves it
+    if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Stop() end
 
     nes:start()
     self:MuteWoWSound()
@@ -736,19 +1156,58 @@ function addon:StartGameLoop()
     local NES_FRAME_TIME = 1 / 60   -- 一个 NES 帧的目标时长(秒)
     local MAX_CATCHUP = 4           -- 单个 WoW 帧内最多追几个 NES 帧(防卡死螺旋)
     self._accum = 0
+    -- Display sync. On a ~60 Hz display (V-Sync) WoW and NES frames have almost
+    -- the same period, so a plain accumulator hovers around a frame boundary and
+    -- alternates 0 and 2 NES frames per WoW frame: visible judder, and the APU
+    -- (which can only start sounds once per WoW frame) loses its rhythm. While
+    -- the average WoW frame time stays within 3% of 1/60 s, run exactly one NES
+    -- frame per WoW frame instead (the game runs at the display rate, <=3% off).
+    self._avgElapsed = NES_FRAME_TIME
+    -- kept across pause/resume until /fc profreset, so the speed figures cover
+    -- the whole measured session
+    local timing = self._timing or { updates = 0, synced = 0, hist = { [0] = 0, 0, 0, 0, 0 }, maxMs = 0, sumMs = 0, drops = 0 }
+    timing.realTime = timing.realTime or 0
+    timing.nesFrames = timing.nesFrames or 0
+    self._timing = timing
 
     self._driver:SetScript("OnUpdate", function(_, elapsed)
         if not (isRunning and nes) then return end
+        local t0 = debugprofilestop and debugprofilestop() or 0
 
-        self._accum = self._accum + elapsed
-        local budget = MAX_CATCHUP
+        self._avgElapsed = self._avgElapsed * 0.95 + elapsed * 0.05
+        local frames
+        -- /fc sync: "auto" locks only when WoW runs at ~60 fps; "display" always
+        -- runs one NES frame per WoW frame while WoW is at 38-66 fps (perfectly
+        -- even motion, but the game slows to WoW's frame rate); "off" never locks.
+        local syncMode = WowFCDB and WowFCDB.syncMode or "auto"
+        local lock
+        if syncMode == "display" then
+            lock = elapsed > NES_FRAME_TIME * 0.9 and elapsed < NES_FRAME_TIME * 1.6
+        elseif syncMode == "auto" then
+            lock = math.abs(self._avgElapsed - NES_FRAME_TIME) < NES_FRAME_TIME * 0.03
+                and elapsed > NES_FRAME_TIME * 0.5 and elapsed < NES_FRAME_TIME * 1.5
+        end
+        if lock then
+            frames = 1
+            self._accum = 0
+            timing.synced = timing.synced + 1
+        else
+            self._accum = self._accum + elapsed
+            frames = math.min(MAX_CATCHUP, math.floor(self._accum / NES_FRAME_TIME))
+            self._accum = self._accum - frames * NES_FRAME_TIME
+        end
+        timing.updates = timing.updates + 1
+        timing.hist[math.min(frames, 4)] = timing.hist[math.min(frames, 4)] + 1
+        -- real-time speed: wall-clock seconds vs NES frames actually run
+        timing.realTime = timing.realTime + elapsed
+        timing.nesFrames = timing.nesFrames + frames
+
         -- 固定时间步进:积累够一个 NES 帧时长就推进一帧,落后时追帧(有上限)
-        while self._accum >= NES_FRAME_TIME and budget > 0 do
-            self._accum = self._accum - NES_FRAME_TIME
-            budget = budget - 1
+        for _ = 1, frames do
             local ok, err = pcall(function()
                 nes:frame()
             end)
+            if ok then self:_trackSmbClock() end
             if not ok then
                 print("|cffff0000WowFC|r: " .. (L["MSG_RUNTIME_ERROR"] or "Runtime error: ") .. tostring(err))
                 isRunning = false
@@ -762,6 +1221,7 @@ function addon:StartGameLoop()
         -- 避免 _accum 无限膨胀导致越来越卡
         if self._accum > NES_FRAME_TIME * MAX_CATCHUP then
             self._accum = 0
+            timing.drops = timing.drops + 1
         end
 
         -- 渲染与模拟解耦:每个 WoW 帧最多渲染一次最新帧(声音/渲染分离的关键)。
@@ -771,11 +1231,81 @@ function addon:StartGameLoop()
             local ok = pcall(function() nes:presentDeferred() end)
             if not ok then end  -- 渲染异常不应中断模拟/声音
         end
+
+        local ms = (debugprofilestop and debugprofilestop() or 0) - t0
+        timing.sumMs = timing.sumMs + ms
+        if ms > timing.maxMs then timing.maxMs = ms end
     end)
 end
 
+-- /fc prof: where the rest of the WoW frame goes, from the client's own addon
+-- profiler (C_AddOnProfiler): game frame time, all addons, top addons by CPU.
+function addon:DumpAddonPerf(out)
+    out = out or print
+    local P = C_AddOnProfiler
+    if not (P and P.GetTopKAddOnsForMetric) then return end
+    local M = Enum and Enum.AddOnProfilerMetric
+    local recent = M and M.RecentAverageTime or 1
+    local peak = M and M.PeakTime or 4
+    local ok, err = pcall(function()
+        local app = P.GetApplicationMetric and P.GetApplicationMetric(recent) or 0
+        local all = P.GetOverallMetric and P.GetOverallMetric(recent) or 0
+        out(string.format("|cff00ff00WowFC addons|r (avg of last 60 frames): game frame %.2f ms, all addons %.2f ms",
+            app, all))
+        for i, r in ipairs(P.GetTopKAddOnsForMetric(recent, 8) or {}) do
+            local pk = P.GetAddOnMetric and P.GetAddOnMetric(r.addOnName, peak) or 0
+            out(string.format("  %d. %s  %.2f ms  (peak %.1f ms)", i, r.addOnName, r.metricValue, pk))
+        end
+    end)
+    if not ok then out("|cffff8800WowFC|r: addon profiler unavailable: " .. tostring(err)) end
+end
+
+-- /fc prof: how evenly NES frames land on WoW frames (see display sync above)
+function addon:DumpTiming(out)
+    out = out or print
+    local t = self._timing
+    if not t or t.updates == 0 then return end
+    local h = t.hist
+    out(string.format("|cff00ff00WowFC timing|r: WoW %.1f fps (avg), synced %.0f%%, NES frames per WoW frame 0:%d 1:%d 2:%d 3:%d 4+:%d, drops %d",
+        1 / (self._avgElapsed or 1), t.synced / t.updates * 100, h[0], h[1], h[2], h[3], h[4], t.drops))
+    out(string.format("  addon time per WoW frame: avg %.2f ms, max %.2f ms", t.sumMs / t.updates, t.maxMs))
+    if t.realTime and t.realTime > 0 then
+        local fps = t.nesFrames / t.realTime
+        out(string.format("  game speed: %d NES frames in %.1f s real time = %.2f fps = %.1f%% of a real NTSC NES (60.10 fps)",
+            t.nesFrames, t.realTime, fps, fps / 60.0988 * 100))
+    end
+    if t.smbIntervals and t.smbIntervals > 0 and t.smbSum > 0 then
+        local rate = t.smbIntervals / t.smbSum
+        out(string.format("  SMB clock: %d TIME ticks timed, %.3f per second real time (original NTSC: 2.504/s) = %.1f%%",
+            t.smbIntervals, rate, rate / 2.504 * 100))
+    end
+end
+
+-- SMB1 only: watch the in-game TIME digits ($07F8-$07FA) against GetTime(),
+-- an independent check of real game speed (the original drops it every 24
+-- frames = 2.504 times per second on NTSC).
+function addon:_trackSmbClock()
+    local t = self._timing
+    if not (t and nes and nes._smb1HackEnabled and GetTime) then return end
+    local m = nes.cpu.mem
+    local v = m[0x07F8] * 100 + m[0x07F9] * 10 + m[0x07FA]
+    if t.smbPrev and v == t.smbPrev - 1 then
+        local now = GetTime()
+        -- only normal consecutive ticks (~0.4 s): TIME stops during deaths and
+        -- pauses, and drains every frame in the end-of-level score tally
+        if t.smbLast and now - t.smbLast > 0.25 and now - t.smbLast < 1.0 then
+            t.smbIntervals = (t.smbIntervals or 0) + 1
+            t.smbSum = (t.smbSum or 0) + (now - t.smbLast)
+        end
+        t.smbLast = now
+    end
+    t.smbPrev = v
+end
+
 -- 停止游戏循环
-function addon:StopGameLoop()    if self._driver then
+function addon:StopGameLoop()
+    if nes and nes.apu then nes.apu:stopAll() end
+    if self._driver then
         self._driver:SetScript("OnUpdate", nil)
     end
     if frameTimer then
@@ -970,6 +1500,11 @@ function addon:ShowHelp()
     print(L["HELP_CMD_BOOST"] or "  |cffffff00/fc boost|r      Toggle performance boost")
     print(L["HELP_CMD_SOUND"] or "  |cffffff00/fc sound <on|off>|r Toggle sound")
     print(L["HELP_CMD_DEBUG"] or "  |cffffff00/fc debug|r      Runtime status")
+    print("  |cffffff00/fc accuracy <fast|compat>|r  Emulation timing (compat = old, slower)")
+    print("  |cffffff00/fc latency|r  WoW settings that add input lag")
+    print("  |cffffff00/fc music <on|off>|r  Pre-rendered lossless music (where generated)")
+    print("  |cffffff00/fc music loop <native|clock>|r  How music loops (native = gapless, test)")
+    print("  |cffffff00/fc jukebox|r  Listen to the games' music without playing")
 end
 
 -- 事件注册
@@ -989,3 +1524,106 @@ end)
 
 -- 导出
 _G["WowFC"] = addon
+
+-- /fc soundprobe: what the client's sound API really offers (beyond the docs).
+-- Lists every sound/music/audio function, then plays Sound\probe.wav (0-15 s:
+-- low beeps, from 15 s: high beeps) with extra PlaySoundFile arguments, one
+-- test every 4 s. High beeps right away = a start offset works. Results are
+-- saved to WowFCDB.soundProbe (SavedVariables after /reload).
+function addon:SoundProbe()
+    local out = {}
+    local function log(s) out[#out + 1] = s; print("|cff00ff00WowFC probe|r " .. s) end
+    WowFCDB = WowFCDB or {}
+    WowFCDB.soundProbe = out
+    local names = {}
+    for k, v in pairs(_G) do
+        if type(k) == "string" then
+            local lk = k:lower()
+            if type(v) == "function" and (lk:find("sound") or lk:find("music") or lk:find("audio")) then
+                names[#names + 1] = k
+            elseif type(v) == "table" and k:match("^C_") then
+                for fk, fv in pairs(v) do
+                    local lf = (k .. "." .. tostring(fk)):lower()
+                    if type(fv) == "function" and (lf:find("sound") or lf:find("music") or lf:find("audio")) then
+                        names[#names + 1] = k .. "." .. tostring(fk)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(names)
+    log("functions: " .. table.concat(names, ", "))
+    -- methods of every UI object type (frames, models, scenes, animations...)
+    local types = { "Frame", "Button", "CheckButton", "EditBox", "ScrollFrame", "SimpleHTML", "Slider",
+        "StatusBar", "Cooldown", "ColorSelect", "MessageFrame", "Model", "PlayerModel", "DressUpModel",
+        "CinematicModel", "TabardModel", "ModelScene", "MovieFrame", "Minimap", "Browser", "OffScreenFrame",
+        "ArchaeologyDigSiteFrame", "QuestPOIFrame", "ScenarioPOIFrame", "UnitPositionFrame", "FogOfWarFrame" }
+    local probeParent = CreateFrame("Frame")
+    probeParent:Hide()
+    local function scan(label, obj)
+        local found, mt = {}, getmetatable(obj)
+        local idx = mt and mt.__index
+        if type(idx) == "table" then
+            for k, v in pairs(idx) do
+                local lk = tostring(k):lower()
+                if type(v) == "function" and (lk:find("sound") or lk:find("music") or lk:find("audio")
+                    or lk:find("movie") or lk:find("voice") or lk:find("play")) then
+                    found[#found + 1] = tostring(k)
+                end
+            end
+        end
+        table.sort(found)
+        log(label .. ": " .. (#found > 0 and table.concat(found, ", ") or "-"))
+    end
+    for _, t in ipairs(types) do
+        local ok, obj = pcall(CreateFrame, t, nil, probeParent)
+        if ok and obj then
+            scan(t, obj)
+            if t == "ModelScene" and obj.CreateActor then
+                local ok2, actor = pcall(obj.CreateActor, obj)
+                if ok2 and actor then scan("ModelSceneActor", actor) end
+            end
+            if obj.CreateAnimationGroup then
+                local ok3, ag = pcall(obj.CreateAnimationGroup, obj)
+                if ok3 and ag then
+                    scan("AnimationGroup", ag)
+                    for _, at in ipairs({ "Alpha", "Translation", "Scale", "Rotation", "Path", "FlipBook", "TextureCoordTranslation", "VertexColor" }) do
+                        local ok4, a = pcall(ag.CreateAnimation, ag, at)
+                        if ok4 and a then scan("Animation." .. at, a) end
+                    end
+                end
+            end
+            if obj.CreateTexture then scan("Texture", obj:CreateTexture()) end
+            if obj.CreateFontString then scan("FontString", obj:CreateFontString()) end
+        else
+            log(t .. ": (cannot create)")
+        end
+    end
+    local P = "Interface/AddOns/WowFC/Sound/probe.wav"
+    local tests = {
+        { "1 baseline (low beeps)", { P, "Master" } },
+        { "2 arg3 = 15", { P, "Master", 15 } },
+        { "3 arg3 = 15000", { P, "Master", 15000 } },
+        { "4 arg3 = 0.2 (volume?)", { P, "Master", 0.2 } },
+        { "5 arg3 = false, arg4 = 15", { P, "Master", false, 15 } },
+        { "6 arg4 = 15000", { P, "Master", nil, 15000 } },
+        { "7 arg5 = 15", { P, "Master", nil, nil, 15 } },
+        { "8 table {startTime=15}", { P, "Master", { startTime = 15, offset = 15, volume = 0.2 } } },
+    }
+    local handle
+    local function run(i)
+        if handle then StopSound(handle) end
+        handle = nil
+        local t = tests[i]
+        if not t then
+            log("done - say for each test: low or high beeps, loud or quiet, nothing")
+            return
+        end
+        local args = t[2]
+        local ok, a, b = pcall(PlaySoundFile, args[1], args[2], args[3], args[4], args[5])
+        log(string.format("test %s: %s (%s, %s)", t[1], ok and "ok" or ("error: " .. tostring(a)), tostring(a), tostring(b)))
+        if ok then handle = b end
+        C_Timer.After(4, function() run(i + 1) end)
+    end
+    run(1)
+end

@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+CHR atlas generator for TileRenderer.lua.
+
+WoW addons cannot upload pixel data at runtime, so the tile renderer draws NES
+tiles from pre-baked textures. For every CHR-ROM tile this script writes three
+8x8 white masks (one per non-transparent 2-bit color value 1, 2, 3) into
+32-bit TGA atlases. In game each mask is a texture tinted with SetVertexColor
+to the current palette color, so one on-screen tile costs at most 3 textures.
+
+Output (inside the addon folder):
+    CHR/<rom>_<k>.tga                 atlas pages, 1024 px wide, power-of-two high
+    Utils/CHRAtlas_Generated.lua      _G.WowFC_CHR_ATLAS[romFilename] metadata
+
+Cell layout: cell = tile * 3 + (value - 1), 128 cells per row, 16384 cells
+(1024x1024 px) per page. Pages are kept power-of-two for the WoW client.
+
+CHR-RAM ROMs (0 CHR banks) have no static graphics and are skipped; the addon
+falls back to the pixel renderer for them where the client allows it.
+
+ROM sources: every .nes file in ROMs/, plus every ROM embedded in
+Utils/ROMData_Generated.lua that has no matching .nes file.
+
+Usage:
+    python gen_chr_atlas.py [--addon-dir PATH]
+"""
+
+import argparse
+import os
+import re
+import struct
+import sys
+
+ATLAS_W = 1024
+CELL = 8
+COLS = ATLAS_W // CELL            # 128 cells per row
+MAX_ROWS = 128                    # 1024 px high at most
+CELLS_PER_PAGE = COLS * MAX_ROWS  # 16384
+WOW_DIR = "Interface\\AddOns\\WowFC\\CHR\\"
+
+
+def safe_name(filename):
+    base = os.path.splitext(filename)[0]
+    return re.sub(r"[^A-Za-z0-9]+", "_", base).strip("_") or "rom"
+
+
+def parse_ines(data):
+    """Return the CHR-ROM bytes of an iNES image (b'' for CHR-RAM)."""
+    if len(data) < 16 or data[0:4] != b"NES\x1a":
+        raise ValueError("not an iNES file")
+    prg_banks = data[4]
+    chr_banks = data[5]
+    trainer = 512 if (data[6] & 0x04) else 0
+    start = 16 + trainer + prg_banks * 0x4000
+    return bytes(data[start:start + chr_banks * 0x2000])
+
+
+def tile_masks(chr_data, tile):
+    """Return ([64 values], used_bits) for one tile; value 0..3 per pixel."""
+    base = tile * 16
+    values = []
+    used = 0
+    for y in range(8):
+        lo = chr_data[base + y]
+        hi = chr_data[base + y + 8]
+        for x in range(8):
+            shift = 7 - x
+            v = ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1)
+            values.append(v)
+            if v:
+                used |= 1 << (v - 1)
+    return values, used
+
+
+def next_pow2(n):
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def write_tga(path, width, height, alpha_rows):
+    """32-bit uncompressed TGA, white RGB, given alpha; stored bottom-up."""
+    header = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0,
+                         width, height, 32, 0x08)
+    with open(path, "wb") as f:
+        f.write(header)
+        for y in range(height - 1, -1, -1):
+            row = alpha_rows[y]
+            out = bytearray(width * 4)
+            for x in range(width):
+                a = row[x]
+                if a:
+                    i = x * 4
+                    out[i] = out[i + 1] = out[i + 2] = 0xFF
+                    out[i + 3] = a
+            f.write(out)
+
+
+def build_atlas(rom_name, chr_data, chr_dir):
+    """Write the atlas pages for one ROM; return its Lua metadata dict."""
+    tiles = len(chr_data) // 16
+    cells = tiles * 3
+    pages = (cells + CELLS_PER_PAGE - 1) // CELLS_PER_PAGE
+    stem = safe_name(rom_name)
+    used_chars = []
+    page_info = []
+
+    page_alpha = []
+    for p in range(pages):
+        first = p * CELLS_PER_PAGE
+        count = min(CELLS_PER_PAGE, cells - first)
+        rows = (count + COLS - 1) // COLS
+        height = next_pow2(rows * CELL)
+        page_alpha.append([bytearray(ATLAS_W) for _ in range(height)])
+        fname = "%s_%d.tga" % (stem, p)
+        page_info.append((fname, height))
+
+    for t in range(tiles):
+        values, used = tile_masks(chr_data, t)
+        used_chars.append(chr(48 + used))
+        for v in (1, 2, 3):
+            if not (used >> (v - 1)) & 1:
+                continue
+            cell = t * 3 + (v - 1)
+            p, local = divmod(cell, CELLS_PER_PAGE)
+            cy, cx = divmod(local, COLS)
+            alpha = page_alpha[p]
+            for y in range(8):
+                row = alpha[cy * CELL + y]
+                for x in range(8):
+                    if values[y * 8 + x] == v:
+                        row[cx * CELL + x] = 0xFF
+
+    for p, (fname, height) in enumerate(page_info):
+        write_tga(os.path.join(chr_dir, fname), ATLAS_W, height, page_alpha[p])
+
+    return {
+        "tiles": tiles,
+        "pages": [(WOW_DIR + fname, height) for fname, height in page_info],
+        "used": "".join(used_chars),
+    }
+
+
+def lua_string(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_lua(path, atlases):
+    lines = [
+        "-- CHRAtlas_Generated.lua",
+        "-- Generated by tools/gen_chr_atlas.py - do not edit.",
+        "-- Metadata for TileRenderer.lua: per-ROM CHR mask atlases in CHR/.",
+        "-- cell = tile*3 + (value-1); %d cells per row, %d cells per page." % (COLS, CELLS_PER_PAGE),
+        "-- used: one char per tile, byte-48 = bitmask of color values 1..3 present.",
+        "",
+        "_G.WowFC_CHR_ATLAS = _G.WowFC_CHR_ATLAS or {}",
+        "",
+    ]
+    for rom_name in sorted(atlases):
+        a = atlases[rom_name]
+        lines.append("WowFC_CHR_ATLAS[%s] = {" % lua_string(rom_name))
+        lines.append("    tiles = %d, cols = %d, cell = %d, width = %d, cellsPerPage = %d,"
+                     % (a["tiles"], COLS, CELL, ATLAS_W, CELLS_PER_PAGE))
+        lines.append("    pages = {")
+        for i, (wow_path, height) in enumerate(a["pages"]):
+            lines.append("        [%d] = { path = %s, height = %d }," % (i, lua_string(wow_path), height))
+        lines.append("    },")
+        used = a["used"]
+        lines.append("    used = %s," % lua_string(used))
+        lines.append("}")
+        lines.append("")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines))
+
+
+def roms_from_generated_lua(path):
+    """Yield (filename, bytes) for ROMs embedded in ROMData_Generated.lua."""
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    for m in re.finditer(r'WowFC_ROM_DATA\["((?:[^"\\]|\\.)*)"\]\s*=\s*\{(.*?)\n\}', text, re.S):
+        name = m.group(1).replace('\\"', '"')
+        data = bytes(int(h, 16) for h in re.findall(r"0x([0-9A-Fa-f]{2})", m.group(2)))
+        yield name, data
+
+
+def collect_roms(addon_dir):
+    roms = {}
+    roms_dir = os.path.join(addon_dir, "ROMs")
+    if os.path.isdir(roms_dir):
+        for fn in sorted(os.listdir(roms_dir)):
+            if fn.lower().endswith(".nes"):
+                with open(os.path.join(roms_dir, fn), "rb") as f:
+                    roms[fn] = f.read()
+    for name, data in roms_from_generated_lua(os.path.join(addon_dir, "Utils", "ROMData_Generated.lua")):
+        roms.setdefault(name, data)
+    return roms
+
+
+def generate(addon_dir, roms=None):
+    """Build atlases for the given {filename: bytes} (default: collect them)."""
+    if roms is None:
+        roms = collect_roms(addon_dir)
+    chr_dir = os.path.join(addon_dir, "CHR")
+    os.makedirs(chr_dir, exist_ok=True)
+    atlases = {}
+    for name, data in roms.items():
+        try:
+            chr_data = parse_ines(data)
+        except ValueError as e:
+            print("  skip %s: %s" % (name, e))
+            continue
+        if not chr_data:
+            print("  skip %s: CHR-RAM (no static tiles)" % name)
+            continue
+        atlases[name] = build_atlas(name, chr_data, chr_dir)
+        print("  atlas %s: %d tiles, %d page(s)" % (name, atlases[name]["tiles"], len(atlases[name]["pages"])))
+    write_lua(os.path.join(addon_dir, "Utils", "CHRAtlas_Generated.lua"), atlases)
+    return atlases
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate CHR mask atlases for WowFC TileRenderer")
+    parser.add_argument("--addon-dir", default=None, help="WowFC addon folder (default: ../WowFC)")
+    args = parser.parse_args()
+    addon_dir = args.addon_dir or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "WowFC"))
+    if not os.path.exists(os.path.join(addon_dir, "WowFC.toc")):
+        print("WowFC.toc not found in %s" % addon_dir)
+        sys.exit(1)
+    print("WowFC CHR atlas generator: %s" % addon_dir)
+    generate(addon_dir)
+    print("done")
+
+
+if __name__ == "__main__":
+    main()
