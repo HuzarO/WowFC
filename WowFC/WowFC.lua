@@ -1530,6 +1530,52 @@ function addon:SoundProbe()
     end
     table.sort(names)
     log("functions: " .. table.concat(names, ", "))
+    -- methods of every UI object type (frames, models, scenes, animations...)
+    local types = { "Frame", "Button", "CheckButton", "EditBox", "ScrollFrame", "SimpleHTML", "Slider",
+        "StatusBar", "Cooldown", "ColorSelect", "MessageFrame", "Model", "PlayerModel", "DressUpModel",
+        "CinematicModel", "TabardModel", "ModelScene", "MovieFrame", "Minimap", "Browser", "OffScreenFrame",
+        "ArchaeologyDigSiteFrame", "QuestPOIFrame", "ScenarioPOIFrame", "UnitPositionFrame", "FogOfWarFrame" }
+    local probeParent = CreateFrame("Frame")
+    probeParent:Hide()
+    local function scan(label, obj)
+        local found, mt = {}, getmetatable(obj)
+        local idx = mt and mt.__index
+        if type(idx) == "table" then
+            for k, v in pairs(idx) do
+                local lk = tostring(k):lower()
+                if type(v) == "function" and (lk:find("sound") or lk:find("music") or lk:find("audio")
+                    or lk:find("movie") or lk:find("voice") or lk:find("play")) then
+                    found[#found + 1] = tostring(k)
+                end
+            end
+        end
+        table.sort(found)
+        log(label .. ": " .. (#found > 0 and table.concat(found, ", ") or "-"))
+    end
+    for _, t in ipairs(types) do
+        local ok, obj = pcall(CreateFrame, t, nil, probeParent)
+        if ok and obj then
+            scan(t, obj)
+            if t == "ModelScene" and obj.CreateActor then
+                local ok2, actor = pcall(obj.CreateActor, obj)
+                if ok2 and actor then scan("ModelSceneActor", actor) end
+            end
+            if obj.CreateAnimationGroup then
+                local ok3, ag = pcall(obj.CreateAnimationGroup, obj)
+                if ok3 and ag then
+                    scan("AnimationGroup", ag)
+                    for _, at in ipairs({ "Alpha", "Translation", "Scale", "Rotation", "Path", "FlipBook", "TextureCoordTranslation", "VertexColor" }) do
+                        local ok4, a = pcall(ag.CreateAnimation, ag, at)
+                        if ok4 and a then scan("Animation." .. at, a) end
+                    end
+                end
+            end
+            if obj.CreateTexture then scan("Texture", obj:CreateTexture()) end
+            if obj.CreateFontString then scan("FontString", obj:CreateFontString()) end
+        else
+            log(t .. ": (cannot create)")
+        end
+    end
     local P = "Interface/AddOns/WowFC/Sound/probe.wav"
     local tests = {
         { "1 baseline (low beeps)", { P, "Master" } },

@@ -20,3 +20,6 @@ WowFC/Utils/DMCMap_Generated.lua
 
 # Audio previews rendered from game audio (tools/apu_render.lua)
 audio_preview/
+
+# NSF music rips (tools/gen_music.lua reads them): material from the games
+nsf/

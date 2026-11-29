@@ -58,17 +58,43 @@ do
     list:close()
 end
 
+-- NSF / NSFe rips in <repo>/nsf/ (any file name with the game's title, e.g.
+-- "Micro Machines.nsf"): the most complete source, they replace the others
+local NSF = dofile(ROOT .. "/tools/nsf.lua")
+local function normTitle(t)
+    t = t:lower():gsub("%.nsfe?$", ""):gsub("%.nes$", ""):gsub("%b()", ""):gsub("%b[]", "")
+    return (t:gsub("[^%w]", ""))
+end
+do
+    local list = io.popen('dir /b "' .. (ROOT .. "/nsf"):gsub("/", "\\") .. '" 2>nul')
+    local byTitle = {}
+    for rom, title in pairs(WowFC_ROM_TITLES or {}) do byTitle[normTitle(title)] = rom end
+    for name in list:lines() do
+        if name:lower():match("%.nsfe?$") then
+            local rom = byTitle[normTitle(name)]
+            if rom then
+                CONFIG[rom] = { mode = "nsf", nsfPath = ROOT .. "/nsf/" .. name, songs = {}, maxSeconds = 600 }
+            else
+                print("nsf/" .. name .. ": no ROM with this title (name it like the game, e.g. \"Micro Machines.nsf\")")
+            end
+        end
+    end
+    list:close()
+end
+
 -- games whose songs are captured from play (tools/music_loops.lua)
 do
     local ok, loops = pcall(dofile, ROOT .. "/tools/music_loops.lua")
     if ok and type(loops) == "table" then
         for rom, lc in pairs(loops) do
             local cfg = CONFIG[rom]
-            if not cfg then
+            if cfg and cfg.nsfPath then
+                -- an NSF rip is there: nothing to capture
+            elseif not cfg then
                 cfg = { mode = "nsf", songs = {}, maxSeconds = 600 }
                 CONFIG[rom] = cfg
             end
-            cfg.loops = lc
+            if not cfg.nsfPath then cfg.loops = lc end
         end
     end
 end
@@ -85,6 +111,36 @@ local function readRom(name)
 end
 
 local frameHashes, findLoop
+
+-- record one song of an NSF rip (tools/nsf.lua)
+local function recordNSFFile(romData, cfg, song)
+    local p = cfg._nsfPlayer
+    if not p then p = NSF.player(cfg._nsf); cfg._nsfPlayer = p end
+    p.apu.capture = {}
+    p:start(song.nsfTrack)
+    local h, cyc = {}, {}
+    local maxFrames = math.floor((cfg.maxSeconds or 240) * 60)
+    local lastSound, sounding = 0, false
+    for f = 1, maxFrames do
+        local ch = p:frame()
+        local any = false
+        for c = 1, NCH do
+            h[#h + 1] = ch[c]
+            if ch[c] ~= 0 then any = true end
+        end
+        cyc[#cyc + 1] = p:cycle()
+        if any then lastSound = f; sounding = true end
+        if sounding and f - lastSound > 300 then break end
+        if not sounding and f >= 1200 then break end
+        if f % 600 == 0 then
+            local fh = frameHashes(h)
+            local st
+            for g = 1, #fh do if fh[g] ~= 0 then st = g; break end end
+            if st and findLoop(fh, st) then break end
+        end
+    end
+    return p.apu.capture, h, cyc, 0, 1
+end
 
 -- Loops that repeat only within +-1 frame per note (engines with a
 -- fractional tempo, e.g. Mega Man 3): channel by channel, frames from j and
@@ -352,6 +408,18 @@ for romName, cfg in pairs(CONFIG) do
         local entries = {}
         local seenSongs = {}
         local seenLoops = {}
+        if cfg.nsfPath then
+            local nsf = NSF.read(cfg.nsfPath)
+            cfg._nsf = nsf
+            if (nsf.chips or 0) ~= 0 then
+                print(string.format("  warning: this NSF uses expansion sound chips (flags %02X), which are not emulated", nsf.chips))
+            end
+            for k = 1, nsf.songs do
+                cfg.songs[#cfg.songs + 1] = { nsfTrack = k, name = nsf.labels[k] or string.format("Track %02d", k) }
+            end
+            print(string.format("  NSF %s: %d tracks, init $%04X, play $%04X%s", cfg.nsfPath:match("[^/]+$"), nsf.songs,
+                nsf.init, nsf.play, nsf.banks and ", banked" or ""))
+        end
         if cfg.loops then
             local t0 = os.clock()
             local info = assert(SE.analyze(romData, { frames = cfg.loops.frames, script = cfg.loops.script }))
@@ -362,7 +430,8 @@ for romName, cfg in pairs(CONFIG) do
         end
         for si, song in ipairs(cfg.songs) do
             local t0 = os.clock()
-            local events, h, cyc, cycle0, consumed = (cfg.mode == "nsf" and recordNSF or record)(romData, cfg, song)
+            local recorder = song.nsfTrack and recordNSFFile or (cfg.mode == "nsf" and recordNSF or record)
+            local events, h, cyc, cycle0, consumed = recorder(romData, cfg, song)
             local fh = frameHashes(h)
             local s
             for f = consumed, #fh do if fh[f] ~= 0 then s = f; break end end
