@@ -32,6 +32,9 @@ local MISS_LIMIT = 18    -- miss points before giving up: a frame where the game
 local NCH = 5
 local HMOD = 2147483629
 local FADE_MS = 30
+local KEY_LIMIT = 10          -- frames of "same notes, other pitch" before giving up
+local SUPPRESS_FRAMES = 36000 -- a song the game plays in another key stays off
+                              -- until another song starts (at most 10 min)
 
 _G.WowFC_Music = {}
 local Music = _G.WowFC_Music
@@ -118,6 +121,7 @@ end
 
 -- live: this frame's fingerprints (5 numbers). Returns the cover flags.
 function Music:update(live)
+    self.clock = (self.clock or 0) + 1
     local ring = self.ring
     for i = 1, (K - 1) * NCH do ring[i] = ring[i + NCH] end
     local base = (K - 1) * NCH
@@ -136,8 +140,7 @@ function Music:update(live)
         -- (by another song, or by its own opening)
         if self.miss == 0 or (tr == self.tracks[a.track] and a.frame ~= tr.startFrame) then a = nil end
     end
-    if a then
-        self:_start(a)
+    if a and self:_start(a) then
         for c = 1, NCH do cover[c] = false end
         return cover
     end
@@ -148,10 +151,25 @@ function Music:update(live)
         local h = tr.h
         local fb = (f - 1) * NCH
         local any = false
+        local otherKey = false
         for c = 1, NCH do
-            local m = h[fb + c] == live[c]
+            local e, l = h[fb + c], live[c]
+            local m = e == l
             cover[c] = m
-            if m and live[c] ~= 0 then any = true end
+            if m and l ~= 0 then any = true end
+            -- pulses / triangle: same note start, duty and volume, other
+            -- pitch - the game plays this song in another key (e.g. Super
+            -- Robin Hood transposes per level); the file would double it
+            if c <= 3 and not m and e ~= 0 and l ~= 0 and (e - 1 - (e - 1) % 2048) == (l - 1 - (l - 1) % 2048) then
+                otherKey = true
+            end
+        end
+        self.keyOff = otherKey and (self.keyOff or 0) + 1 or math.max(0, (self.keyOff or 0) - 0.25)
+        if self.keyOff >= KEY_LIMIT then
+            self.suppress = self.suppress or {}
+            self.suppress[tr] = self.clock + SUPPRESS_FRAMES
+            self:stop()
+            return cover
         end
         -- a frame where the song itself is silent matches without evidence
         local silent = true
@@ -205,6 +223,12 @@ end
 
 function Music:_start(a)
     local tr = self.tracks[a.track]
+    if self.suppress and (self.suppress[tr] or 0) > self.clock then return false end
+    -- a new song lifts the "other key" block of the others
+    if self.suppress then
+        for t in pairs(self.suppress) do if t ~= tr then self.suppress[t] = nil end end
+    end
+    self.keyOff = 0
     self.track = tr
     self.frame = a.frame
     self.miss = 0
@@ -213,6 +237,7 @@ function Music:_start(a)
     else
         self:_play(tr.file, tr.seconds, tr.loopFile, tr.loopSeconds)
     end
+    return true
 end
 
 -- Attach the music of a ROM (if its MusicData was loaded) to an APU.

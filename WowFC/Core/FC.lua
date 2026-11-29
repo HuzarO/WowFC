@@ -110,14 +110,33 @@ end
 -- 加载 ROM
 function FC:loadROM(data)
     local success, err = pcall(function()
+        -- Power-on: a new game gets a fresh CPU, PPU and APU, so nothing of
+        -- the previous game is left (RAM, VRAM, PRG page tables, sound state,
+        -- raster records). Only the player's settings carry over.
+        local oldApu, noIdle = self.apu, self.cpu and self.cpu.noIdle
+        local soundOn = oldApu and oldApu.enabled
+        local volumeMode = oldApu and oldApu.volumeMode
+        if oldApu then oldApu:stopAll() end
+        self.cpu = CPU:new(self)
+        self.cpu.noIdle = noIdle
+        self.cpu.mmapWrite = function(address, value) self:memoryMapperWrite(address, value) end
+        self.cpu.mmapLoad = function(address) return self:memoryMapperLoad(address) end
+        self.ppu = PPU:new(self)
+        self.apu = APU:new(self)
+        if soundOn ~= nil then self.apu:setEnabled(soundOn) end
+        if volumeMode then self.apu:setVolumeMode(volumeMode) end
+        self.frameCount = 0
+        self._nmiPending, self._frameInProgress, self._pendingPresent = false, false, false
+
         self.rom = ROM:new(self)
         self.rom:load(data)
         self.mmap = self.rom:createMapper()
-        self:reset()
-        self:_detectSmb1Hack()
-        -- CPU 取指/ROM 读快速路径:PRG page tables (CPU:setPrgPage). Mappers
+        -- CPU 取指/ROM 读快速路径:PRG page tables (CPU:setPrgPage), pointed at
+        -- the new ROM before the reset reads its reset vector. Mappers
         -- without syncPrgPages fall back to memoryMapperLoad for every read.
         self.cpu:setPrgSource(self.rom.rom)
+        self:reset()
+        self:_detectSmb1Hack()
         self:_syncPrgPages()
     end)
 

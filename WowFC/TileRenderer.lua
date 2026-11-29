@@ -189,6 +189,9 @@ end
 
 -- Force every cell and sprite to be rewritten on the next Render.
 function R:Invalidate()
+    -- per-frame colour snapshots are keyed by the PPU's frame number, which
+    -- starts again at 0 when another game is loaded
+    self._snapCache = nil
     -- _page = -1 forces SetTexture again: page numbers repeat across ROMs
     for _, b in pairs(self.bands) do
         b.contentKey = nil
