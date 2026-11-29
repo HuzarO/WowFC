@@ -108,6 +108,11 @@ function addon:OnInitialize()
     SLASH_WowFC3 = "/WowFC"
     SlashCmdList["WowFC"] = function(msg)
         msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if msg == "soundprobe" then
+            -- (before "sound", which would take it)
+            self:SoundProbe()
+            return
+        end
         if msg == "prof" then
             if nes then
                 -- printed to chat and kept in WowFCDB.profLog, which WoW writes to
@@ -1496,3 +1501,60 @@ end)
 
 -- 导出
 _G["WowFC"] = addon
+
+-- /fc soundprobe: what the client's sound API really offers (beyond the docs).
+-- Lists every sound/music/audio function, then plays Sound\probe.wav (0-15 s:
+-- low beeps, from 15 s: high beeps) with extra PlaySoundFile arguments, one
+-- test every 4 s. High beeps right away = a start offset works. Results are
+-- saved to WowFCDB.soundProbe (SavedVariables after /reload).
+function addon:SoundProbe()
+    local out = {}
+    local function log(s) out[#out + 1] = s; print("|cff00ff00WowFC probe|r " .. s) end
+    WowFCDB = WowFCDB or {}
+    WowFCDB.soundProbe = out
+    local names = {}
+    for k, v in pairs(_G) do
+        if type(k) == "string" then
+            local lk = k:lower()
+            if type(v) == "function" and (lk:find("sound") or lk:find("music") or lk:find("audio")) then
+                names[#names + 1] = k
+            elseif type(v) == "table" and k:match("^C_") then
+                for fk, fv in pairs(v) do
+                    local lf = (k .. "." .. tostring(fk)):lower()
+                    if type(fv) == "function" and (lf:find("sound") or lf:find("music") or lf:find("audio")) then
+                        names[#names + 1] = k .. "." .. tostring(fk)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(names)
+    log("functions: " .. table.concat(names, ", "))
+    local P = "Interface/AddOns/WowFC/Sound/probe.wav"
+    local tests = {
+        { "1 baseline (low beeps)", { P, "Master" } },
+        { "2 arg3 = 15", { P, "Master", 15 } },
+        { "3 arg3 = 15000", { P, "Master", 15000 } },
+        { "4 arg3 = 0.2 (volume?)", { P, "Master", 0.2 } },
+        { "5 arg3 = false, arg4 = 15", { P, "Master", false, 15 } },
+        { "6 arg4 = 15000", { P, "Master", nil, 15000 } },
+        { "7 arg5 = 15", { P, "Master", nil, nil, 15 } },
+        { "8 table {startTime=15}", { P, "Master", { startTime = 15, offset = 15, volume = 0.2 } } },
+    }
+    local handle
+    local function run(i)
+        if handle then StopSound(handle) end
+        handle = nil
+        local t = tests[i]
+        if not t then
+            log("done - say for each test: low or high beeps, loud or quiet, nothing")
+            return
+        end
+        local args = t[2]
+        local ok, a, b = pcall(PlaySoundFile, args[1], args[2], args[3], args[4], args[5])
+        log(string.format("test %s: %s (%s, %s)", t[1], ok and "ok" or ("error: " .. tostring(a)), tostring(a), tostring(b)))
+        if ok then handle = b end
+        C_Timer.After(4, function() run(i + 1) end)
+    end
+    run(1)
+end

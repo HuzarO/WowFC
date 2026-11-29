@@ -23,6 +23,7 @@
 --       file = path, seconds, startFrame = a,  -- file audio begins after frame a,
 --                                              -- ends at the loop start
 --       loopFile = path, loopSeconds, loopFrom = j, loopTo = i,  -- frames j..i-1 repeat
+--       approx = true: they repeat within +-1 frame per note (fractional tempo)
 --   }, ... } }
 
 local K = 4              -- frames in a detection window
@@ -46,18 +47,21 @@ local function combine(x, v) return (x * 1000003 + v) % HMOD end
 -- window key of frames (last - K + 1)..last of a flat fingerprint array,
 -- leaving out channel `skip` (0 = none); nil when the window is mostly silent
 local function windowKey(h, last, skip)
-    local x, nonzero = 7, 0
+    local x, nonzero, changes = 7, 0, 0
     for f = last - K + 1, last do
         local base = (f - 1) * NCH
         for c = 1, NCH do
             if c ~= skip then
                 local v = h[base + c]
                 if v ~= 0 then nonzero = nonzero + 1 end
+                if f > last - K + 1 and v ~= h[base + c - NCH] then changes = changes + 1 end
                 x = combine(x, v)
             end
         end
     end
-    if nonzero < 2 then return nil end
+    -- a mostly silent or completely static window (a held state) also
+    -- occurs outside the song: not a usable anchor
+    if nonzero < 2 or changes == 0 then return nil end
     return x
 end
 Music.windowKey = windowKey
@@ -188,9 +192,14 @@ function Music:update(live)
         local fb = (f - 1) * NCH
         local any = false
         local otherKey = false
+        local approx = tr.approx
         for c = 1, NCH do
             local e, l = h[fb + c], live[c]
             local m = e == l
+            -- songs whose loops repeat within +-1 frame per note
+            if not m and approx then
+                m = h[fb + c - NCH] == l or h[fb + c + NCH] == l
+            end
             cover[c] = m
             if m and l ~= 0 then any = true end
             -- pulses / triangle: same note start, duty and volume, other
@@ -223,6 +232,9 @@ function Music:update(live)
             self.miss = self.miss + (active <= 1 and 3 or 1)
         end
         if self.miss >= MISS_LIMIT then
+            -- lost: not restarted for half a second (no start/stop flapping)
+            self.cool = self.cool or {}
+            self.cool[tr] = self.clock + 30
             self:stop()
             return cover
         end
@@ -260,6 +272,7 @@ end
 function Music:_start(a)
     local tr = self.tracks[a.track]
     if self.suppress and (self.suppress[tr] or 0) > self.clock then return false end
+    if self.cool and (self.cool[tr] or 0) > self.clock then return false end
     -- a new song lifts the "other key" block of the others
     if self.suppress then
         for t in pairs(self.suppress) do if t ~= tr then self.suppress[t] = nil end end

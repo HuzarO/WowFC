@@ -58,6 +58,21 @@ do
     list:close()
 end
 
+-- games whose songs are captured from play (tools/music_loops.lua)
+do
+    local ok, loops = pcall(dofile, ROOT .. "/tools/music_loops.lua")
+    if ok and type(loops) == "table" then
+        for rom, lc in pairs(loops) do
+            local cfg = CONFIG[rom]
+            if not cfg then
+                cfg = { mode = "nsf", songs = {}, maxSeconds = 600 }
+                CONFIG[rom] = cfg
+            end
+            cfg.loops = lc
+        end
+    end
+end
+
 local K = WowFC_Music.K
 local NCH = 5
 local GAIN = 2.6          -- matches the level of the synthesized tones (tools/gen_tones.py)
@@ -71,14 +86,97 @@ end
 
 local frameHashes, findLoop
 
+-- Loops that repeat only within +-1 frame per note (engines with a
+-- fractional tempo, e.g. Mega Man 3): channel by channel, frames from j and
+-- from j + P match when one of the two may skip a frame now and then.
+local function alignChannel(h, c, a, b, n, maxSkips)
+    local skips = 0
+    local function v(f) return h[(f - 1) * NCH + c] end
+    while b <= n and a < b do
+        local x, y = v(a), v(b)
+        if x == y then
+            a, b = a + 1, b + 1
+        elseif a + 1 <= n and v(a + 1) == y then
+            a, skips = a + 1, skips + 1
+        elseif b + 1 <= n and x == v(b + 1) then
+            b, skips = b + 1, skips + 1
+        else
+            return false
+        end
+        if skips > maxSkips then return false end
+    end
+    return true
+end
+
+local function loopHolds(h, n, j, P)
+    local span = n - (j + P)
+    if span < P then return false end
+    local maxSkips = math.floor(span / 20)
+    for c = 1, NCH do
+        if not alignChannel(h, c, j, j + P, n, maxSkips) then return false end
+    end
+    return true
+end
+
+local function findLoopApprox(h, n, s)
+    -- candidate periods: distances between equal 24-frame windows of the
+    -- busiest channel
+    local best, bestCount = 1, -1
+    for c = 1, NCH do
+        local cnt = 0
+        for f = s, n do if h[(f - 1) * NCH + c] ~= 0 then cnt = cnt + 1 end end
+        if cnt > bestCount then best, bestCount = c, cnt end
+    end
+    local W = 24
+    local pos, votes = {}, {}
+    for f = s, n - W, 4 do
+        local x, nz = 11, 0
+        for k = 0, W - 1 do
+            local v = h[(f + k - 1) * NCH + best]
+            if v ~= 0 then nz = nz + 1 end
+            x = (x * 1000003 + v) % HMOD
+        end
+        if nz >= 8 then
+            local list = pos[x]
+            if list then
+                for _, q in ipairs(list) do
+                    local P = f - q
+                    if P >= 120 and P <= (n - s) / 2 then votes[P] = (votes[P] or 0) + 1 end
+                end
+                list[#list + 1] = f
+            else
+                pos[x] = { f }
+            end
+        end
+    end
+    local cands = {}
+    for P, v in pairs(votes) do if v >= 3 then cands[#cands + 1] = P end end
+    table.sort(cands)
+    for _, P in ipairs(cands) do
+        if loopHolds(h, n, n - 2 * P, P) then
+            -- earliest loop start (holding is monotone in j): binary search
+            local lo, hi = s, n - 2 * P
+            while lo < hi do
+                local mid = math.floor((lo + hi) / 2)
+                if loopHolds(h, n, mid, P) then hi = mid else lo = mid + 1 end
+            end
+            return lo, lo + P
+        end
+    end
+    return nil
+end
+
 -- record one song with the sound engine alone (tools/sound_engine.lua)
 local function recordNSF(romData, cfg, song)
     local found = cfg.found
-    if not cfg._info then
-        cfg._info = assert(SE.analyze(romData, { frames = found.frames }))
-        assert(cfg._info.play == found.play, "sound engine moved - run find_music.lua again")
+    local info = song.info
+    if not info then
+        if not cfg._info then
+            cfg._info = assert(SE.analyze(romData, { frames = found.frames }))
+            assert(cfg._info.play == found.play, "sound engine moved - run find_music.lua again")
+        end
+        info = cfg._info
     end
-    local info = cfg._info
     local p = SE.player(romData, info.snaps[song.snap])
     p:restore()
     p.apu.capture = {}
@@ -86,9 +184,10 @@ local function recordNSF(romData, cfg, song)
         local regs
         for _, it in ipairs(info.inits) do if it.addr == song.call then regs = it.regs end end
         p:callInit(song.call, song.value, regs, song.reg)
-    else
+    elseif song.poke then
         p:poke(song.poke, song.value)
     end
+    -- (loops: nothing to start, the engine goes on with what was playing)
     local h, cyc = {}, {}
     local maxFrames = math.floor((cfg.maxSeconds or 240) * 60)
     local lastSound, sounding = 0, false
@@ -102,6 +201,7 @@ local function recordNSF(romData, cfg, song)
         cyc[#cyc + 1] = p:cycle()
         if any then lastSound = f; sounding = true end
         if sounding and f - lastSound > 300 then break end
+        if not sounding and f >= 1200 then break end
         if f % 600 == 0 then
             local fh = frameHashes(h)
             local st
@@ -251,6 +351,15 @@ for romName, cfg in pairs(CONFIG) do
         local romData = readRom(romName)
         local entries = {}
         local seenSongs = {}
+        local seenLoops = {}
+        if cfg.loops then
+            local t0 = os.clock()
+            local info = assert(SE.analyze(romData, { frames = cfg.loops.frames, script = cfg.loops.script }))
+            for k = 1, #info.snaps do
+                cfg.songs[#cfg.songs + 1] = { snap = k, info = info, loopOnly = true, name = string.format("Play %03d", k) }
+            end
+            print(string.format("  scripted play: engine $%04X, %d snapshots (%.1f s)", info.play, #info.snaps, os.clock() - t0))
+        end
         for si, song in ipairs(cfg.songs) do
             local t0 = os.clock()
             local events, h, cyc, cycle0, consumed = (cfg.mode == "nsf" and recordNSF or record)(romData, cfg, song)
@@ -262,7 +371,30 @@ for romName, cfg in pairs(CONFIG) do
                     song.name, tostring(consumed), #fh))
             else
                 local j, i
-                if not song.jingle then j, i = findLoop(fh, s) end
+                local approx = false
+                if not song.jingle then
+                    j, i = findLoop(fh, s)
+                    if not i then
+                        j, i = findLoopApprox(h, #fh, s)
+                        approx = i ~= nil
+                    end
+                end
+                if song.loopOnly then
+                    if not i then
+                        print(string.format("  %-14s no loop - skipped", song.name))
+                        goto continue
+                    end
+                    -- the same loop seen from another snapshot starts at
+                    -- another phase: compare length and the sum of its frames
+                    local sum = 0
+                    for f = j, i - 1 do sum = (sum + fh[f]) % HMOD end
+                    local key = (i - j) .. ":" .. sum
+                    if seenLoops[key] then
+                        print(string.format("  %-14s same loop as %s - skipped", song.name, seenLoops[key]))
+                        goto continue
+                    end
+                    seenLoops[key] = song.name
+                end
                 local holdEnd
                 if i then
                     -- a "loop" that is really a held state after the song (a
@@ -275,11 +407,29 @@ for romName, cfg in pairs(CONFIG) do
                         if ok then holdEnd = math.min(#fh, j + 30); j, i = nil, nil; break end
                     end
                 end
+                if song.loopOnly and not i then
+                    print(string.format("  %-14s held end state, no loop - skipped", song.name))
+                    goto continue
+                end
                 if i then
                     -- the loop anchor needs K frames of the song before the loop
                     -- start; frames repeat to the end, so the loop may start later
                     local d = math.max(0, s + K - j)
                     j, i = j + d, i + d
+                    -- the tracker joins at the frame before the loop start; a
+                    -- static window there (a held state) is no usable anchor,
+                    -- so start the loop at the first frame after some change
+                    local function static(last)
+                        for f = last - K + 2, last do
+                            for c = 1, NCH do
+                                if h[(f - 1) * NCH + c] ~= h[(f - 2) * NCH + c] then return false end
+                            end
+                        end
+                        return true
+                    end
+                    local r = 0
+                    while r < i - j and i + r <= #fh and static(j + r - 1) do r = r + 1 end
+                    if r < i - j and i + r <= #fh then j, i = j + r, i + r end
                 end
                 local lastAbs
                 if i then
@@ -314,9 +464,13 @@ for romName, cfg in pairs(CONFIG) do
                 local rel = "Interface\\AddOns\\" .. folder .. "\\Music\\"
                 -- main file: up to the loop start (the loop file takes over there)
                 -- (a song that loops from its first frame starts with the loop file)
-                local mainS = slice(samples, cycle0, cyc[s + K - 1], cyc[i and (j - 1) or lastAbs])
+                local mainS = song.loopOnly and {} or slice(samples, cycle0, cyc[s + K - 1], cyc[i and (j - 1) or lastAbs])
                 local entry = { name = song.name, startFrame = K }
-                if #mainS > 0 then
+                if song.loopOnly then
+                    -- joined at the loop point (the anchor frame before the loop)
+                    entry.startFrame = j - s
+                    entry.file = rel .. base .. "_loop.wav"
+                elseif #mainS > 0 then
                     APURender.writeWav(dir .. "/Music/" .. base .. ".wav", mainS, GAIN)
                     entry.file = rel .. base .. ".wav"
                     entry.seconds = #mainS / APURender.OUT_HZ
@@ -336,10 +490,12 @@ for romName, cfg in pairs(CONFIG) do
                     if not entry.seconds then entry.seconds = entry.loopSeconds end
                     entry.loopFrom = j - s + 1
                     entry.loopTo = i - s + 1
+                    entry.approx = approx or nil
                 end
                 entries[#entries + 1] = entry
-                print(string.format("  %-14s %5.1f s%s  (%.1f s to make)", song.name, #mainS / APURender.OUT_HZ,
-                    i and string.format(", loop %.1f s", (i - j) / 60.0988) or ", no loop", os.clock() - t0))
+                print(string.format("  %-14s %5.1f s%s%s  (%.1f s to make)", song.name, #mainS / APURender.OUT_HZ,
+                    i and string.format(", loop %.1f s", (i - j) / 60.0988) or ", no loop",
+                    approx and " (+-1 frame)" or "", os.clock() - t0))
             end
             ::continue::
         end
@@ -351,8 +507,8 @@ for romName, cfg in pairs(CONFIG) do
         for _, e in ipairs(entries) do
             o:write(string.format("{ name = %q, startFrame = %d, file = %q, seconds = %.6f, ", e.name, e.startFrame, e.file, e.seconds))
             if e.loopFile then
-                o:write(string.format("loopFile = %q, loopSeconds = %.6f, loopFrom = %d, loopTo = %d, ",
-                    e.loopFile, e.loopSeconds, e.loopFrom, e.loopTo))
+                o:write(string.format("loopFile = %q, loopSeconds = %.6f, loopFrom = %d, loopTo = %d, %s",
+                    e.loopFile, e.loopSeconds, e.loopFrom, e.loopTo, e.approx and "approx = true, " or ""))
             end
             o:write("h = {", luaList(e.h), "} },\n")
         end
