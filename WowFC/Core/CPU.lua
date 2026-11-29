@@ -21,8 +21,12 @@ local rshift = bit.rshift
 --      取指与 ROM 内操作数读几乎全落在这一区,是每帧最高频的访存来源。
 --   其它(PPU/APU/PRG-RAM 等)走 mapper 慢路径。
 -- 6502 程序绝大部分指令访问 RAM/ROM,这两条捷径能砍掉每帧数千次 method call。
+-- cpu.traceMem(addr, value|nil): optional hook for offline analysis tools
+-- (tools/sound_engine.lua); only the stepping path (CPU:emulate) calls it.
 local function cpuLoad(cpu, addr)
     addr = band(addr, 0xFFFF)
+    local tr = cpu.traceMem
+    if tr then tr(addr, nil) end
     if addr < 0x2000 then
         return cpu.mem[band(addr, 0x7FF)]
     elseif addr >= 0x8000 then
@@ -38,6 +42,8 @@ end
 local function cpuWrite(cpu, addr, value)
     addr = band(addr, 0xFFFF)
     value = band(value, 0xFF)
+    local tr = cpu.traceMem
+    if tr then tr(addr, value) end
     if addr < 0x2000 then
         cpu.mem[band(addr, 0x7FF)] = value
     else

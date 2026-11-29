@@ -125,6 +125,23 @@ function Music:update(live)
 
     local cover = self.cover
     local tr = self.track
+
+    -- the opening (or loop point) of a song in the last K frames: start it,
+    -- also while another song is tracked (the game changed songs) or while
+    -- this one has gone off track (it was restarted)
+    local a = self:_anchor()
+    if a and tr then
+        -- while the tracked song still matches, other anchors are just
+        -- look-alike passages; only a song that has gone off can be replaced
+        -- (by another song, or by its own opening)
+        if self.miss == 0 or (tr == self.tracks[a.track] and a.frame ~= tr.startFrame) then a = nil end
+    end
+    if a then
+        self:_start(a)
+        for c = 1, NCH do cover[c] = false end
+        return cover
+    end
+
     if tr then
         local f = self.frame + 1
         self.frame = f
@@ -142,9 +159,14 @@ function Music:update(live)
         if any or silent then
             self.miss = 0
         else
-            local liveSilent = true
-            for c = 1, NCH do if live[c] ~= 0 then liveSilent = false; break end end
-            self.miss = self.miss + (liveSilent and 3 or 1)
+            -- the game went (nearly) silent: a pause or the end of the song.
+            -- A triangle with period 0/1 is a common way to mute it.
+            local active = 0
+            for c = 1, NCH do
+                local v = live[c]
+                if v ~= 0 and not (c == 3 and (v - 1) % 2048 < 2) then active = active + 1 end
+            end
+            self.miss = self.miss + (active <= 1 and 3 or 1)
         end
         if self.miss >= MISS_LIMIT then
             self:stop()
@@ -166,25 +188,31 @@ function Music:update(live)
         return cover
     end
 
-    -- idle: look for the opening or the loop point of a song
-    for skip = 0, NCH do
-        local key = windowKey(ring, K, skip)
-        local a = key and self.sig[skip][key]
-        if a then
-            local tr = self.tracks[a.track]
-            self.track = tr
-            self.frame = a.frame
-            self.miss = 0
-            if a.file == tr.loopFile then
-                self:_play(tr.loopFile, tr.loopSeconds, tr.loopFile, tr.loopSeconds)
-            else
-                self:_play(tr.file, tr.seconds, tr.loopFile, tr.loopSeconds)
-            end
-            break
-        end
-    end
     for c = 1, NCH do cover[c] = false end
     return cover
+end
+
+-- the anchor (song opening or loop point) the last K frames match, if any
+function Music:_anchor()
+    local ring, sig = self.ring, self.sig
+    for skip = 0, NCH do
+        local key = windowKey(ring, K, skip)
+        local a = key and sig[skip][key]
+        if a then return a end
+    end
+    return nil
+end
+
+function Music:_start(a)
+    local tr = self.tracks[a.track]
+    self.track = tr
+    self.frame = a.frame
+    self.miss = 0
+    if a.file == tr.loopFile then
+        self:_play(tr.loopFile, tr.loopSeconds, tr.loopFile, tr.loopSeconds)
+    else
+        self:_play(tr.file, tr.seconds, tr.loopFile, tr.loopSeconds)
+    end
 end
 
 -- Attach the music of a ROM (if its MusicData was loaded) to an APU.
