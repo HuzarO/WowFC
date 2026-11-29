@@ -509,6 +509,10 @@ for romName, cfg in pairs(CONFIG) do
                     lastAbs = s
                     for f = #fh, s, -1 do if fh[f] ~= 0 then lastAbs = math.min(#fh, f + 30); break end end
                 end
+                if os.getenv("MUSIC_DEBUG") then
+                    print(string.format("    debug: frames %d, s %s, loop %s-%s, holdEnd %s, lastAbs %s",
+                        #fh, tostring(s), tostring(j), tostring(i), tostring(holdEnd), tostring(lastAbs)))
+                end
                 -- skip short effects (no loop, under 3 s) and repeats of a song
                 local sig = 7
                 for f = s, lastAbs do sig = (sig * 1000003 + fh[f]) % HMOD end

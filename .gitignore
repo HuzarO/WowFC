@@ -23,3 +23,6 @@ audio_preview/
 
 # NSF music rips (tools/gen_music.lua reads them): material from the games
 nsf/
+
+# ROM copies prepared for NesNsfRipper (mapper 71 -> 2)
+nsf_input/
