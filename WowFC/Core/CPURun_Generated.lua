@@ -20,7 +20,9 @@ local NONE = {}
 -- operand reads of I/O: tell the PPU how many CPU cycles of the batch have
 -- run, so mid-line reads ($2004, $2002) see the right dot
 local function LOADC(cpu, addr, c) cpu._batchCycles = c; cpu._ioCount = cpu._ioCount + 1; local v = cpu:load(addr); cpu._batchCycles = 0; return v end
-local function STORE(cpu, addr, v) cpu:write(addr, v) end
+-- I/O writes also report their cycle within the batch (APU capture timestamps)
+local function STORE(cpu, addr, v, c) cpu._batchCycles = c; cpu:write(addr, v); cpu._batchCycles = 0 end
+
 
 function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
     local cycles, instrs = 0, 0
@@ -32,11 +34,11 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
         if self.cyclesToHalt > 0 then return cycles, instrs, "io" end
         if spEntry and self.REG_SP >= spEntry then return cycles, instrs, "sp" end
     end
+    local c0 = cycles
     local mem, pg = self.mem, self.prgPages
     local A, X, Y, PC, SP = self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP
     local C, Z, I, D = self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL
     local B, U, V, N = self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN
-    local fast = 0
     local reason = "budget"
     local io, jmpself = false, false
     if not self._ioCount then self._ioCount = 0 end
@@ -50,248 +52,227 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
         local pt = pg[PC - po]
         local op = (pt and pt[po]) or LOAD(self, PC)
         local cyc
-
-        if op < 0x80 then
-            if op < 0x40 then
-                if op < 0x20 then
-                    if op < 0x10 then
-                        if op < 0x08 then
-                            if op < 0x04 then
-                                if op == 0x00 then
-                                    PC = PC + 2
-                                    local pv = band(rshift(PC, 8), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    local pv = band(band(PC, 0xFF), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    B = 1
-                                    local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    I = 1
-                                    PC = ((pg[(0xFFFE) - (0xFFFE) % 8192] or NONE)[(0xFFFE) % 8192] or LOAD(self, 0xFFFE)) + ((pg[(0xFFFF) - (0xFFFF) % 8192] or NONE)[(0xFFFF) % 8192] or LOAD(self, 0xFFFF)) * 256
-                                    cyc = 7
-                                elseif op == 0x01 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x05 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    A = bor(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x06 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = mem[ea]
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1), 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
+        if op < 0xA6 then
+            if op < 0x69 then
+                if op < 0x31 then
+                    if op == 0x10 then
+                        if N == 0 then
+                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                        if off > 127 then off = off - 256 end
+                        local bp = PC + 2
+                        local np = band(bp + off, 0xFFFF)
+                        PC = np
+                        if off < 0 then
+                        local ioc = self._ioCount
+                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
                         else
-                            if op < 0x0C then
-                                if op == 0x08 then
-                                    B = 1
-                                    local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    PC = PC + 1
-                                    cyc = 3
-                                elseif op == 0x09 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    A = bor(A, iv)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x0A then
-                                    C = band(rshift(A, 7), 1)
-                                    A = band(lshift(A, 1), 0xFF)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x0D then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x0E then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1), 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
+                        PC = PC + 2
+                        cyc = 2
                         end
                     else
-                        if op < 0x18 then
-                            if op < 0x14 then
-                                if op == 0x10 then
-                                    if N == 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
-                                    else
-                                    PC = PC + 2
-                                    cyc = 2
-                                    end
-                                elseif op == 0x11 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x15 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    A = bor(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x16 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = mem[ea]
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1), 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0x1C then
+                        if op < 0x25 then
+                            if op < 0x21 then
                                 if op == 0x18 then
                                     C = 0
                                     PC = PC + 1
                                     cyc = 2
-                                elseif op == 0x19 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x1D then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x1E then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1), 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    end
-                else
-                    if op < 0x30 then
-                        if op < 0x28 then
-                            if op < 0x24 then
-                                if op == 0x20 then
-                                    local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 2
-                                    local pv = band(rshift(PC, 8), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    local pv = band(band(PC, 0xFF), 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    PC = np
-                                    cyc = 6
-                                elseif op == 0x21 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op < 0x0D then
+                                        if op == 0x0A then
+                                            C = band(rshift(A, 7), 1)
+                                            A = band(lshift(A, 1), 0xFF)
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x05 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                A = bor(A, mem[ea])
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x06 then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    PC = PC + 2
+                                                    cyc = 3
+                                                    local v = mem[ea]
+                                                    C = band(rshift(v, 7), 1)
+                                                    v = band(lshift(v, 1), 0xFF)
+                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x09 then
+                                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                        PC = PC + 2
+                                                        cyc = 2
+                                                        A = bor(A, iv)
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x08 then
+                                                            B = 1
+                                                            local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
+                                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                            SP = band(SP - 1, 0xFF)
+                                                            PC = PC + 1
+                                                            cyc = 3
+                                                        else
+                                                            if op == 0x00 then
+                                                                PC = PC + 2
+                                                                local pv = band(rshift(PC, 8), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                local pv = band(band(PC, 0xFF), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                B = 1
+                                                                local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                I = 1
+                                                                PC = ((pg[(0xFFFE) - (0xFFFE) % 8192] or NONE)[(0xFFFE) % 8192] or LOAD(self, 0xFFFE)) + ((pg[(0xFFFF) - (0xFFFF) % 8192] or NONE)[(0xFFFF) % 8192] or LOAD(self, 0xFFFF)) * 256
+                                                                cyc = 7
+                                                            else
+                                                                if op == 0x01 then
+                                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                    PC = PC + 2
+                                                                    cyc = 6
+                                                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op == 0x20 then
+                                            local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 2
+                                            local pv = band(rshift(PC, 8), 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            local pv = band(band(PC, 0xFF), 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            PC = np
+                                            cyc = 6
+                                        else
+                                            if op == 0x11 then
+                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                local ea = band(base + Y, 0xFFFF)
+                                                PC = PC + 2
+                                                cyc = 5
+                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x1D then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op < 0x15 then
+                                                        if op == 0x0D then
+                                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x0E then
+                                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                PC = PC + 3
+                                                                cyc = 4
+                                                                local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                C = band(rshift(v, 7), 1)
+                                                                v = band(lshift(v, 1), 0xFF)
+                                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                N = v >= 128 and 1 or 0
+                                                                Z = v == 0 and 1 or 0
+                                                            else
+                                                                PC = PC + 1
+                                                                cyc = 2
+                                                            end
+                                                        end
+                                                    else
+                                                        if op == 0x19 then
+                                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            local ea = band(base + Y, 0xFFFF)
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x15 then
+                                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                PC = PC + 2
+                                                                cyc = 4
+                                                                A = bor(A, mem[ea])
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0x16 then
+                                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 4
+                                                                    local v = mem[ea]
+                                                                    C = band(rshift(v, 7), 1)
+                                                                    v = band(lshift(v, 1), 0xFF)
+                                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x1E then
+                                                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                        local ea = band(base + X, 0xFFFF)
+                                                                        PC = PC + 3
+                                                                        cyc = 4
+                                                                        local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                        C = band(rshift(v, 7), 1)
+                                                                        v = band(lshift(v, 1), 0xFF)
+                                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                        N = v >= 128 and 1 or 0
+                                                                        Z = v == 0 and 1 or 0
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             else
                                 if op == 0x24 then
@@ -302,423 +283,155 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     V = band(rshift(m, 6), 1)
                                     N = band(rshift(m, 7), 1)
                                     Z = band(A, m) == 0 and 1 or 0
-                                elseif op == 0x25 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    A = band(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x26 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = mem[ea]
-                                    local c = C
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1) + c, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0x2C then
-                                if op == 0x28 then
-                                    SP = band(SP + 1, 0xFF)
-                                    local st = mem[0x100 + SP]
-                                    C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
-                                    B = 0
-                                    U = 1
-                                    PC = PC + 1
-                                    cyc = 4
-                                elseif op == 0x29 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    A = band(A, iv)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x2A then
-                                    local c = C
-                                    C = band(rshift(A, 7), 1)
-                                    A = band(lshift(A, 1) + c, 0xFF)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x2C then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    V = band(rshift(m, 6), 1)
-                                    N = band(rshift(m, 7), 1)
-                                    Z = band(A, m) == 0 and 1 or 0
-                                elseif op == 0x2D then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x2E then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local c = C
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1) + c, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    else
-                        if op < 0x38 then
-                            if op < 0x34 then
-                                if op == 0x30 then
-                                    if N ~= 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                    if op == 0x21 then
+                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                        PC = PC + 2
+                                        cyc = 6
+                                        A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
                                     else
-                                    PC = PC + 2
-                                    cyc = 2
+                                        PC = PC + 1
+                                        cyc = 2
                                     end
-                                elseif op == 0x31 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x35 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    A = band(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x36 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = mem[ea]
-                                    local c = C
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1) + c, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
                                 end
                             end
                         else
-                            if op < 0x3C then
-                                if op == 0x38 then
-                                    C = 1
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0x39 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
+                            if op == 0x29 then
+                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 2
+                                A = band(A, iv)
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
                             else
-                                if op == 0x3D then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x3E then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local c = C
-                                    C = band(rshift(v, 7), 1)
-                                    v = band(lshift(v, 1) + c, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    end
-                end
-            else
-                if op < 0x60 then
-                    if op < 0x50 then
-                        if op < 0x48 then
-                            if op < 0x44 then
-                                if op == 0x40 then
-                                    SP = band(SP + 1, 0xFF)
-                                    local st = mem[0x100 + SP]
-                                    C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
-                                    SP = band(SP + 1, 0xFF)
-                                    local lo = mem[0x100 + SP]
-                                    SP = band(SP + 1, 0xFF)
-                                    local hi = mem[0x100 + SP]
-                                    PC = bor(lo, lshift(hi, 8))
-                                    cyc = 6
-                                elseif op == 0x41 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x45 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    A = bxor(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x46 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = mem[ea]
-                                    C = band(v, 1)
-                                    v = rshift(v, 1)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0x4C then
-                                if op == 0x48 then
-                                    local pv = band(A, 0xFF)
-                                    if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
-                                    SP = band(SP - 1, 0xFF)
-                                    PC = PC + 1
-                                    cyc = 3
-                                elseif op == 0x49 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    A = bxor(A, iv)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x4A then
-                                    C = band(A, 1)
-                                    A = rshift(A, 1)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x4C then
-                                    local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    if np == PC then jmpself = true elseif np < PC and PC - np < 256 then
-                                    local ioc = self._ioCount
-                                    if np == jT and lw < jI and ioc == jO and A == jA and X == jX and Y == jY and SP == jS and C == jC and Z == jZ and N == jN and V == jV and I == jF and D == jD then jmpself = not self.noIdle end
-                                    jT, jI, jO, jA, jX, jY, jS, jC, jZ, jN, jV, jF, jD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    PC = np
-                                    cyc = 3
-                                elseif op == 0x4D then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x4E then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = band(v, 1)
-                                    v = rshift(v, 1)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    else
-                        if op < 0x58 then
-                            if op < 0x54 then
-                                if op == 0x50 then
-                                    if V == 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                if op < 0x2C then
+                                    if op == 0x26 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = mem[ea]
+                                        local c = C
+                                        C = band(rshift(v, 7), 1)
+                                        v = band(lshift(v, 1) + c, 0xFF)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
                                     else
-                                    PC = PC + 2
-                                    cyc = 2
+                                        if op == 0x2A then
+                                            local c = C
+                                            C = band(rshift(A, 7), 1)
+                                            A = band(lshift(A, 1) + c, 0xFF)
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x25 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                A = band(A, mem[ea])
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x28 then
+                                                    SP = band(SP + 1, 0xFF)
+                                                    local st = mem[0x100 + SP]
+                                                    C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
+                                                    B = 0
+                                                    U = 1
+                                                    PC = PC + 1
+                                                    cyc = 4
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
                                     end
-                                elseif op == 0x51 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x55 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    A = bxor(A, mem[ea])
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x56 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = mem[ea]
-                                    C = band(v, 1)
-                                    v = rshift(v, 1)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0x5C then
-                                if op == 0x58 then
-                                    I = 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0x59 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x5D then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x5E then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = band(v, 1)
-                                    v = rshift(v, 1)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0x2C then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        PC = PC + 3
+                                        cyc = 4
+                                        local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        V = band(rshift(m, 6), 1)
+                                        N = band(rshift(m, 7), 1)
+                                        Z = band(A, m) == 0 and 1 or 0
+                                    else
+                                        if op == 0x30 then
+                                            if N ~= 0 then
+                                            local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            if off > 127 then off = off - 256 end
+                                            local bp = PC + 2
+                                            local np = band(bp + off, 0xFFFF)
+                                            PC = np
+                                            if off < 0 then
+                                            local ioc = self._ioCount
+                                            if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                            bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                            end
+                                            if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                            else
+                                            PC = PC + 2
+                                            cyc = 2
+                                            end
+                                        else
+                                            if op == 0x2E then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                local c = C
+                                                C = band(rshift(v, 7), 1)
+                                                v = band(lshift(v, 1) + c, 0xFF)
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                N = v >= 128 and 1 or 0
+                                                Z = v == 0 and 1 or 0
+                                            else
+                                                if op == 0x2D then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
                     end
                 else
-                    if op < 0x70 then
-                        if op < 0x68 then
-                            if op < 0x64 then
+                    if op == 0x4C then
+                        local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                        if np == PC then jmpself = true elseif np < PC and PC - np < 256 then
+                        local ioc = self._ioCount
+                        if np == jT and lw < jI and ioc == jO and A == jA and X == jX and Y == jY and SP == jS and C == jC and Z == jZ and N == jN and V == jV and I == jF and D == jD then jmpself = not self.noIdle end
+                        jT, jI, jO, jA, jX, jY, jS, jC, jZ, jN, jV, jF, jD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        PC = np
+                        cyc = 3
+                    else
+                        if op < 0x61 then
+                            if op == 0x4A then
+                                C = band(A, 1)
+                                A = rshift(A, 1)
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
+                            else
                                 if op == 0x60 then
                                     SP = band(SP + 1, 0xFF)
                                     local lo = mem[0x100 + SP]
@@ -726,54 +439,291 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     local hi = mem[0x100 + SP]
                                     PC = bor(lo, lshift(hi, 8)) + 1
                                     cyc = 6
-                                elseif op == 0x61 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x65 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local m = mem[ea]
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x66 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = mem[ea]
-                                    local c = C
-                                    C = band(v, 1)
-                                    v = rshift(v, 1) + lshift(c, 7)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op < 0x49 then
+                                        if op == 0x48 then
+                                            local pv = band(A, 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            PC = PC + 1
+                                            cyc = 3
+                                        else
+                                            if op < 0x3D then
+                                                if op == 0x38 then
+                                                    C = 1
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0x36 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        local v = mem[ea]
+                                                        local c = C
+                                                        C = band(rshift(v, 7), 1)
+                                                        v = band(lshift(v, 1) + c, 0xFF)
+                                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x35 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            A = band(A, mem[ea])
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x39 then
+                                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 3
+                                                                cyc = 4
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0x31 then
+                                                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                    local ea = band(base + Y, 0xFFFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 5
+                                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x46 then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    PC = PC + 2
+                                                    cyc = 3
+                                                    local v = mem[ea]
+                                                    C = band(v, 1)
+                                                    v = rshift(v, 1)
+                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x45 then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                        PC = PC + 2
+                                                        cyc = 3
+                                                        A = bxor(A, mem[ea])
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x3D then
+                                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            local ea = band(base + X, 0xFFFF)
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x40 then
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local st = mem[0x100 + SP]
+                                                                C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local lo = mem[0x100 + SP]
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local hi = mem[0x100 + SP]
+                                                                PC = bor(lo, lshift(hi, 8))
+                                                                cyc = 6
+                                                            else
+                                                                if op == 0x3E then
+                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                    local ea = band(base + X, 0xFFFF)
+                                                                    PC = PC + 3
+                                                                    cyc = 4
+                                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                    local c = C
+                                                                    C = band(rshift(v, 7), 1)
+                                                                    v = band(lshift(v, 1) + c, 0xFF)
+                                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x41 then
+                                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                        PC = PC + 2
+                                                                        cyc = 6
+                                                                        A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                        N = A >= 128 and 1 or 0
+                                                                        Z = A == 0 and 1 or 0
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op == 0x50 then
+                                            if V == 0 then
+                                            local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            if off > 127 then off = off - 256 end
+                                            local bp = PC + 2
+                                            local np = band(bp + off, 0xFFFF)
+                                            PC = np
+                                            if off < 0 then
+                                            local ioc = self._ioCount
+                                            if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                            bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                            end
+                                            if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                            else
+                                            PC = PC + 2
+                                            cyc = 2
+                                            end
+                                        else
+                                            if op == 0x49 then
+                                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 2
+                                                A = bxor(A, iv)
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x55 then
+                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    PC = PC + 2
+                                                    cyc = 4
+                                                    A = bxor(A, mem[ea])
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x4D then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x51 then
+                                                            local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                            local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                            local ea = band(base + Y, 0xFFFF)
+                                                            PC = PC + 2
+                                                            cyc = 5
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x58 then
+                                                                I = 0
+                                                                PC = PC + 1
+                                                                cyc = 2
+                                                            else
+                                                                if op == 0x5D then
+                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                    local ea = band(base + X, 0xFFFF)
+                                                                    PC = PC + 3
+                                                                    cyc = 4
+                                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x4E then
+                                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                        PC = PC + 3
+                                                                        cyc = 4
+                                                                        local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                        C = band(v, 1)
+                                                                        v = rshift(v, 1)
+                                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                        N = v >= 128 and 1 or 0
+                                                                        Z = v == 0 and 1 or 0
+                                                                    else
+                                                                        if op == 0x56 then
+                                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                            PC = PC + 2
+                                                                            cyc = 4
+                                                                            local v = mem[ea]
+                                                                            C = band(v, 1)
+                                                                            v = rshift(v, 1)
+                                                                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                            N = v >= 128 and 1 or 0
+                                                                            Z = v == 0 and 1 or 0
+                                                                        else
+                                                                            if op == 0x59 then
+                                                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                                local ea = band(base + Y, 0xFFFF)
+                                                                                PC = PC + 3
+                                                                                cyc = 4
+                                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                                A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                                N = A >= 128 and 1 or 0
+                                                                                Z = A == 0 and 1 or 0
+                                                                            else
+                                                                                if op == 0x5E then
+                                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                                    local ea = band(base + X, 0xFFFF)
+                                                                                    PC = PC + 3
+                                                                                    cyc = 4
+                                                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                                    C = band(v, 1)
+                                                                                    v = rshift(v, 1)
+                                                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                                    N = v >= 128 and 1 or 0
+                                                                                    Z = v == 0 and 1 or 0
+                                                                                else
+                                                                                    PC = PC + 1
+                                                                                    cyc = 2
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         else
-                            if op < 0x6C then
+                            if op == 0x65 then
+                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 3
+                                local m = mem[ea]
+                                local s = m + A + C
+                                local r = band(s, 0xFF)
+                                V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                C = s > 0xFF and 1 or 0
+                                A = r
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
                                 if op == 0x68 then
                                     SP = band(SP + 1, 0xFF)
                                     local v = mem[0x100 + SP]
@@ -782,379 +732,412 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     Z = A == 0 and 1 or 0
                                     PC = PC + 1
                                     cyc = 4
-                                elseif op == 0x69 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    local m = iv
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x6A then
-                                    local c = C
-                                    C = band(A, 1)
-                                    A = rshift(A, 1) + lshift(c, 7)
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x6C then
-                                    local a = self:load(PC + 1) + self:load(PC + 2) * 256
-                                    if band(a, 0xFF) == 0xFF then PC = bor(self:load(a), lshift(self:load(band(a, 0xFF00)), 8)) else PC = bor(self:load(a), lshift(self:load(a + 1), 8)) end
-                                    cyc = 5
-                                elseif op == 0x6D then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x6E then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local c = C
-                                    C = band(v, 1)
-                                    v = rshift(v, 1) + lshift(c, 7)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    else
-                        if op < 0x78 then
-                            if op < 0x74 then
-                                if op == 0x70 then
-                                    if V ~= 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                    if op == 0x66 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = mem[ea]
+                                        local c = C
+                                        C = band(v, 1)
+                                        v = rshift(v, 1) + lshift(c, 7)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
                                     else
-                                    PC = PC + 2
-                                    cyc = 2
+                                        if op == 0x61 then
+                                            local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                            local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                            PC = PC + 2
+                                            cyc = 6
+                                            local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            local s = m + A + C
+                                            local r = band(s, 0xFF)
+                                            V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                            C = s > 0xFF and 1 or 0
+                                            A = r
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                        else
+                                            PC = PC + 1
+                                            cyc = 2
+                                        end
                                     end
-                                elseif op == 0x71 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x75 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local m = mem[ea]
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x76 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = mem[ea]
-                                    local c = C
-                                    C = band(v, 1)
-                                    v = rshift(v, 1) + lshift(c, 7)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0x7C then
-                                if op == 0x78 then
-                                    I = 1
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0x79 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x7D then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = m + A + C
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s > 0xFF and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0x7E then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local c = C
-                                    C = band(v, 1)
-                                    v = rshift(v, 1) + lshift(c, 7)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
                                 end
                             end
                         end
                     end
                 end
-            end
-        else
-            if op < 0xC0 then
-                if op < 0xA0 then
-                    if op < 0x90 then
-                        if op < 0x88 then
-                            if op < 0x84 then
-                                if op == 0x81 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
-                                    else lw = instrs; STORE(self, ea, A); io = true end
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0x84 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
-                                elseif op == 0x85 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    if mem[ea] ~= A then lw = instrs; mem[ea] = A end
-                                elseif op == 0x86 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    if mem[ea] ~= X then lw = instrs; mem[ea] = X end
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
+            else
+                if op == 0xA5 then
+                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                    PC = PC + 2
+                    cyc = 3
+                    A = mem[ea]
+                    N = A >= 128 and 1 or 0
+                    Z = A == 0 and 1 or 0
+                else
+                    if op < 0x8A then
+                        if op == 0x85 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            if mem[ea] ~= A then lw = instrs; mem[ea] = A end
                         else
-                            if op < 0x8C then
-                                if op == 0x88 then
-                                    Y = band(Y - 1, 0xFF)
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0x8A then
-                                    A = X
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
+                            if op == 0x88 then
+                                Y = band(Y - 1, 0xFF)
+                                N = Y >= 128 and 1 or 0
+                                Z = Y == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
                             else
-                                if op == 0x8C then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= Y then lw = instrs; mem[ra] = Y end
-                                    else lw = instrs; STORE(self, ea, Y); io = true end
-                                elseif op == 0x8D then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
-                                    else lw = instrs; STORE(self, ea, A); io = true end
-                                elseif op == 0x8E then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= X then lw = instrs; mem[ra] = X end
-                                    else lw = instrs; STORE(self, ea, X); io = true end
+                                if op < 0x7D then
+                                    if op == 0x69 then
+                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 2
+                                        local m = iv
+                                        local s = m + A + C
+                                        local r = band(s, 0xFF)
+                                        V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                        C = s > 0xFF and 1 or 0
+                                        A = r
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op < 0x71 then
+                                            if op < 0x6D then
+                                                if op == 0x6A then
+                                                    local c = C
+                                                    C = band(A, 1)
+                                                    A = rshift(A, 1) + lshift(c, 7)
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0x6C then
+                                                        local a = self:load(PC + 1) + self:load(PC + 2) * 256
+                                                        if band(a, 0xFF) == 0xFF then PC = bor(self:load(a), lshift(self:load(band(a, 0xFF00)), 8)) else PC = bor(self:load(a), lshift(self:load(a + 1), 8)) end
+                                                        cyc = 5
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x70 then
+                                                    if V ~= 0 then
+                                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    if off > 127 then off = off - 256 end
+                                                    local bp = PC + 2
+                                                    local np = band(bp + off, 0xFFFF)
+                                                    PC = np
+                                                    if off < 0 then
+                                                    local ioc = self._ioCount
+                                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                                    end
+                                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                                    else
+                                                    PC = PC + 2
+                                                    cyc = 2
+                                                    end
+                                                else
+                                                    if op == 0x6D then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        local s = m + A + C
+                                                        local r = band(s, 0xFF)
+                                                        V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                        C = s > 0xFF and 1 or 0
+                                                        A = r
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x6E then
+                                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                            local c = C
+                                                            C = band(v, 1)
+                                                            v = rshift(v, 1) + lshift(c, 7)
+                                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                            if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                            else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                            N = v >= 128 and 1 or 0
+                                                            Z = v == 0 and 1 or 0
+                                                        else
+                                                            PC = PC + 1
+                                                            cyc = 2
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        else
+                                            if op < 0x78 then
+                                                if op == 0x71 then
+                                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 2
+                                                    cyc = 5
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = m + A + C
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s > 0xFF and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x76 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        local v = mem[ea]
+                                                        local c = C
+                                                        C = band(v, 1)
+                                                        v = rshift(v, 1) + lshift(c, 7)
+                                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x75 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local m = mem[ea]
+                                                            local s = m + A + C
+                                                            local r = band(s, 0xFF)
+                                                            V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                            C = s > 0xFF and 1 or 0
+                                                            A = r
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            PC = PC + 1
+                                                            cyc = 2
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x79 then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = m + A + C
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s > 0xFF and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x78 then
+                                                        I = 1
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0x86 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        if mem[ea] ~= X then lw = instrs; mem[ea] = X end
+                                    else
+                                        if op == 0x84 then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 3
+                                            if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
+                                        else
+                                            if op == 0x7D then
+                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                local ea = band(base + X, 0xFFFF)
+                                                PC = PC + 3
+                                                cyc = 4
+                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                local s = m + A + C
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s > 0xFF and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x7E then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local c = C
+                                                    C = band(v, 1)
+                                                    v = rshift(v, 1) + lshift(c, 7)
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x81 then
+                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                        PC = PC + 2
+                                                        cyc = 6
+                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                        if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                                        else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
                     else
-                        if op < 0x98 then
-                            if op < 0x94 then
-                                if op == 0x90 then
-                                    if C == 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
-                                    else
-                                    PC = PC + 2
-                                    cyc = 2
-                                    end
-                                elseif op == 0x91 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 6
+                        if op < 0x9A then
+                            if op < 0x91 then
+                                if op == 0x8D then
+                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                    PC = PC + 3
+                                    cyc = 4
                                     if ea < 0x2000 then local ra = band(ea, 0x7FF)
                                     if mem[ra] ~= A then lw = instrs; mem[ra] = A end
-                                    else lw = instrs; STORE(self, ea, A); io = true end
+                                    else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0x90 then
+                                        if C == 0 then
+                                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        if off > 127 then off = off - 256 end
+                                        local bp = PC + 2
+                                        local np = band(bp + off, 0xFFFF)
+                                        PC = np
+                                        if off < 0 then
+                                        local ioc = self._ioCount
+                                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                        end
+                                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                        else
+                                        PC = PC + 2
+                                        cyc = 2
+                                        end
+                                    else
+                                        if op == 0x8A then
+                                            A = X
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x8E then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= X then lw = instrs; mem[ra] = X end
+                                                else lw = instrs; STORE(self, ea, X, cycles + cyc); io = true end
+                                            else
+                                                if op == 0x8C then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= Y then lw = instrs; mem[ra] = Y end
+                                                    else lw = instrs; STORE(self, ea, Y, cycles + cyc); io = true end
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             else
-                                if op == 0x94 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
-                                elseif op == 0x95 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    if mem[ea] ~= A then lw = instrs; mem[ea] = A end
-                                elseif op == 0x96 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    if mem[ea] ~= X then lw = instrs; mem[ea] = X end
+                                if op == 0x99 then
+                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                    local ea = band(base + Y, 0xFFFF)
+                                    PC = PC + 3
+                                    cyc = 5
+                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                    else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0x98 then
+                                        A = Y
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                        PC = PC + 1
+                                        cyc = 2
+                                    else
+                                        if op == 0x91 then
+                                            local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                            local ea = band(base + Y, 0xFFFF)
+                                            PC = PC + 2
+                                            cyc = 6
+                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                            if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                            else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                        else
+                                            if op == 0x95 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                if mem[ea] ~= A then lw = instrs; mem[ea] = A end
+                                            else
+                                                if op == 0x94 then
+                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    PC = PC + 2
+                                                    cyc = 4
+                                                    if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
+                                                else
+                                                    if op == 0x96 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        if mem[ea] ~= X then lw = instrs; mem[ea] = X end
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         else
-                            if op < 0x9C then
-                                if op == 0x98 then
-                                    A = Y
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0x99 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 5
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
-                                    else lw = instrs; STORE(self, ea, A); io = true end
-                                elseif op == 0x9A then
-                                    SP = X
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
+                            if op == 0x9D then
+                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                local ea = band(base + X, 0xFFFF)
+                                PC = PC + 3
+                                cyc = 5
+                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
                             else
-                                if op == 0x9D then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 5
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
-                                    else lw = instrs; STORE(self, ea, A); io = true end
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    end
-                else
-                    if op < 0xB0 then
-                        if op < 0xA8 then
-                            if op < 0xA4 then
                                 if op == 0xA0 then
                                     local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
                                     PC = PC + 2
@@ -1162,108 +1145,92 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     Y = iv
                                     N = Y >= 128 and 1 or 0
                                     Z = Y == 0 and 1 or 0
-                                elseif op == 0xA1 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xA2 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    X = iv
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xA4 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    Y = mem[ea]
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                elseif op == 0xA5 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    A = mem[ea]
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xA6 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    X = mem[ea]
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0xA2 then
+                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 2
+                                        X = iv
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xA4 then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 3
+                                            Y = mem[ea]
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0x9A then
+                                                SP = X
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                if op == 0xA1 then
+                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    PC = PC + 2
+                                                    cyc = 6
+                                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
-                        else
+                        end
+                    end
+                end
+            end
+        else
+            if op < 0xD1 then
+                if op < 0xC6 then
+                    if op < 0xBA then
+                        if op < 0xB1 then
                             if op < 0xAC then
-                                if op == 0xA8 then
-                                    Y = A
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xA9 then
+                                if op == 0xA9 then
                                     local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
                                     PC = PC + 2
                                     cyc = 2
                                     A = iv
                                     N = A >= 128 and 1 or 0
                                     Z = A == 0 and 1 or 0
-                                elseif op == 0xAA then
-                                    X = A
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0xA6 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        X = mem[ea]
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xA8 then
+                                            Y = A
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0xAA then
+                                                X = A
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                PC = PC + 1
+                                                cyc = 2
+                                            end
+                                        end
+                                    end
                                 end
                             else
-                                if op == 0xAC then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                elseif op == 0xAD then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xAE then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    else
-                        if op < 0xB8 then
-                            if op < 0xB4 then
                                 if op == 0xB0 then
                                     if C ~= 0 then
                                     local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
@@ -1281,7 +1248,48 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     PC = PC + 2
                                     cyc = 2
                                     end
-                                elseif op == 0xB1 then
+                                else
+                                    if op == 0xAD then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        PC = PC + 3
+                                        cyc = 4
+                                        A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op == 0xAC then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 3
+                                            cyc = 4
+                                            Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xAE then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                            else
+                                                PC = PC + 1
+                                                cyc = 2
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            if op == 0xB5 then
+                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                PC = PC + 2
+                                cyc = 4
+                                A = mem[ea]
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
+                                if op == 0xB1 then
                                     local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
                                     local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
                                     local ea = band(base + Y, 0xFFFF)
@@ -1292,101 +1300,67 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     N = A >= 128 and 1 or 0
                                     Z = A == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xB4 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    Y = mem[ea]
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                elseif op == 0xB5 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    A = mem[ea]
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xB6 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    X = mem[ea]
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0xBC then
-                                if op == 0xB8 then
-                                    V = 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xB9 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xBA then
-                                    X = SP
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xBC then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                elseif op == 0xBD then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xBE then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0xB9 then
+                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        local ea = band(base + Y, 0xFFFF)
+                                        PC = PC + 3
+                                        cyc = 4
+                                        if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                        A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op == 0xB4 then
+                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                            PC = PC + 2
+                                            cyc = 4
+                                            Y = mem[ea]
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xB6 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                X = mem[ea]
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                            else
+                                                if op == 0xB8 then
+                                                    V = 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
-                    end
-                end
-            else
-                if op < 0xE0 then
-                    if op < 0xD0 then
-                        if op < 0xC8 then
-                            if op < 0xC4 then
+                    else
+                        if op == 0xC5 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            local s = A - mem[ea]
+                            C = s >= 0 and 1 or 0
+                            local r = band(s, 0xFF)
+                            N = r >= 128 and 1 or 0
+                            Z = r == 0 and 1 or 0
+                        else
+                            if op == 0xBD then
+                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                local ea = band(base + X, 0xFFFF)
+                                PC = PC + 3
+                                cyc = 4
+                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
                                 if op == 0xC0 then
                                     local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
                                     PC = PC + 2
@@ -1396,61 +1370,99 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     local r = band(s, 0xFF)
                                     N = r >= 128 and 1 or 0
                                     Z = r == 0 and 1 or 0
-                                elseif op == 0xC1 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xC4 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local s = Y - mem[ea]
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xC5 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local s = A - mem[ea]
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xC6 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = band(mem[ea] - 1, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op == 0xBE then
+                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        local ea = band(base + Y, 0xFFFF)
+                                        PC = PC + 3
+                                        cyc = 4
+                                        X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xBC then
+                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            local ea = band(base + X, 0xFFFF)
+                                            PC = PC + 3
+                                            cyc = 4
+                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                            Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xC4 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                local s = Y - mem[ea]
+                                                C = s >= 0 and 1 or 0
+                                                local r = band(s, 0xFF)
+                                                N = r >= 128 and 1 or 0
+                                                Z = r == 0 and 1 or 0
+                                            else
+                                                if op == 0xBA then
+                                                    X = SP
+                                                    N = X >= 128 and 1 or 0
+                                                    Z = X == 0 and 1 or 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0xC1 then
+                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                        PC = PC + 2
+                                                        cyc = 6
+                                                        local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
+                        end
+                    end
+                else
+                    if op == 0xD0 then
+                        if Z == 0 then
+                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                        if off > 127 then off = off - 256 end
+                        local bp = PC + 2
+                        local np = band(bp + off, 0xFFFF)
+                        PC = np
+                        if off < 0 then
+                        local ioc = self._ioCount
+                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
                         else
-                            if op < 0xCC then
-                                if op == 0xC8 then
-                                    Y = band(Y + 1, 0xFF)
-                                    N = Y >= 128 and 1 or 0
-                                    Z = Y == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xC9 then
+                        PC = PC + 2
+                        cyc = 2
+                        end
+                    else
+                        if op == 0xCA then
+                            X = band(X - 1, 0xFF)
+                            N = X >= 128 and 1 or 0
+                            Z = X == 0 and 1 or 0
+                            PC = PC + 1
+                            cyc = 2
+                        else
+                            if op == 0xC8 then
+                                Y = band(Y + 1, 0xFF)
+                                N = Y >= 128 and 1 or 0
+                                Z = Y == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
+                            else
+                                if op == 0xC9 then
                                     local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
                                     PC = PC + 2
                                     cyc = 2
@@ -1459,410 +1471,398 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
                                     local r = band(s, 0xFF)
                                     N = r >= 128 and 1 or 0
                                     Z = r == 0 and 1 or 0
-                                elseif op == 0xCA then
-                                    X = band(X - 1, 0xFF)
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xCC then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local s = Y - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xCD then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xCE then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
-                    else
-                        if op < 0xD8 then
-                            if op < 0xD4 then
-                                if op == 0xD0 then
-                                    if Z == 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                    if op == 0xC6 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = band(mem[ea] - 1, 0xFF)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
                                     else
-                                    PC = PC + 2
-                                    cyc = 2
+                                        if op == 0xCE then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 3
+                                            cyc = 4
+                                            local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
+                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                            if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                            else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                            N = v >= 128 and 1 or 0
+                                            Z = v == 0 and 1 or 0
+                                        else
+                                            if op == 0xCD then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                C = s >= 0 and 1 or 0
+                                                local r = band(s, 0xFF)
+                                                N = r >= 128 and 1 or 0
+                                                Z = r == 0 and 1 or 0
+                                            else
+                                                if op == 0xCC then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local s = Y - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    C = s >= 0 and 1 or 0
+                                                    local r = band(s, 0xFF)
+                                                    N = r >= 128 and 1 or 0
+                                                    Z = r == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
                                     end
-                                elseif op == 0xD1 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xD5 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local s = A - mem[ea]
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xD6 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = band(mem[ea] - 1, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0xDC then
-                                if op == 0xD8 then
-                                    D = 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xD9 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xDD then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xDE then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
                                 end
                             end
                         end
                     end
-                else
-                    if op < 0xF0 then
-                        if op < 0xE8 then
-                            if op < 0xE4 then
-                                if op == 0xE0 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    local s = X - iv
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xE1 then
-                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    PC = PC + 2
-                                    cyc = 6
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xE4 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local s = X - mem[ea]
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xE5 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local m = mem[ea]
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xE6 then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 3
-                                    local v = band(mem[ea] + 1, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        else
-                            if op < 0xEC then
-                                if op == 0xE8 then
-                                    X = band(X + 1, 0xFF)
-                                    N = X >= 128 and 1 or 0
-                                    Z = X == 0 and 1 or 0
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xE9 then
-                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    PC = PC + 2
-                                    cyc = 2
-                                    local m = iv
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xEA then
-                                    
-                                    PC = PC + 1
-                                    cyc = 2
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xEC then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local s = X - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    C = s >= 0 and 1 or 0
-                                    local r = band(s, 0xFF)
-                                    N = r >= 128 and 1 or 0
-                                    Z = r == 0 and 1 or 0
-                                elseif op == 0xED then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xEE then
-                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
-                        end
+                end
+            else
+                if op == 0xF0 then
+                    if Z ~= 0 then
+                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                    if off > 127 then off = off - 256 end
+                    local bp = PC + 2
+                    local np = band(bp + off, 0xFFFF)
+                    PC = np
+                    if off < 0 then
+                    local ioc = self._ioCount
+                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                    end
+                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
                     else
-                        if op < 0xF8 then
-                            if op < 0xF4 then
-                                if op == 0xF0 then
-                                    if Z ~= 0 then
-                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    if off > 127 then off = off - 256 end
-                                    local bp = PC + 2
-                                    local np = band(bp + off, 0xFFFF)
-                                    PC = np
-                                    if off < 0 then
-                                    local ioc = self._ioCount
-                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
-                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
-                                    end
-                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
-                                    else
-                                    PC = PC + 2
-                                    cyc = 2
-                                    end
-                                elseif op == 0xF1 then
-                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
-                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 2
-                                    cyc = 5
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            else
-                                if op == 0xF5 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local m = mem[ea]
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xF6 then
-                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
-                                    PC = PC + 2
-                                    cyc = 4
-                                    local v = band(mem[ea] + 1, 0xFF)
-                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
-                            end
+                    PC = PC + 2
+                    cyc = 2
+                    end
+                else
+                    if op == 0xE8 then
+                        X = band(X + 1, 0xFF)
+                        N = X >= 128 and 1 or 0
+                        Z = X == 0 and 1 or 0
+                        PC = PC + 1
+                        cyc = 2
+                    else
+                        if op == 0xE6 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            local v = band(mem[ea] + 1, 0xFF)
+                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                            N = v >= 128 and 1 or 0
+                            Z = v == 0 and 1 or 0
                         else
-                            if op < 0xFC then
-                                if op == 0xF8 then
-                                    D = 1
-                                    PC = PC + 1
-                                    cyc = 2
-                                elseif op == 0xF9 then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + Y, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                else
-                                    PC = PC + 1
-                                    cyc = 2
-                                end
+                            if op == 0xE0 then
+                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 2
+                                local s = X - iv
+                                C = s >= 0 and 1 or 0
+                                local r = band(s, 0xFF)
+                                N = r >= 128 and 1 or 0
+                                Z = r == 0 and 1 or 0
                             else
-                                if op == 0xFD then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
-                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
-                                    local s = A - m - (1 - C)
-                                    local r = band(s, 0xFF)
-                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
-                                    C = s >= 0 and 1 or 0
-                                    A = r
-                                    N = A >= 128 and 1 or 0
-                                    Z = A == 0 and 1 or 0
-                                elseif op == 0xFE then
-                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
-                                    local ea = band(base + X, 0xFFFF)
-                                    PC = PC + 3
-                                    cyc = 4
-                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
-                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
-                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
-                                    else lw = instrs; STORE(self, ea, v); io = true end
-                                    N = v >= 128 and 1 or 0
-                                    Z = v == 0 and 1 or 0
+                                if op < 0xE9 then
+                                    if op == 0xE4 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local s = X - mem[ea]
+                                        C = s >= 0 and 1 or 0
+                                        local r = band(s, 0xFF)
+                                        N = r >= 128 and 1 or 0
+                                        Z = r == 0 and 1 or 0
+                                    else
+                                        if op < 0xE1 then
+                                            if op < 0xDE then
+                                                if op == 0xDD then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    C = s >= 0 and 1 or 0
+                                                    local r = band(s, 0xFF)
+                                                    N = r >= 128 and 1 or 0
+                                                    Z = r == 0 and 1 or 0
+                                                else
+                                                    if op == 0xD9 then
+                                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        local ea = band(base + Y, 0xFFFF)
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                        local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        if op == 0xD5 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local s = A - mem[ea]
+                                                            C = s >= 0 and 1 or 0
+                                                            local r = band(s, 0xFF)
+                                                            N = r >= 128 and 1 or 0
+                                                            Z = r == 0 and 1 or 0
+                                                        else
+                                                            if op == 0xD1 then
+                                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 2
+                                                                cyc = 5
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                C = s >= 0 and 1 or 0
+                                                                local r = band(s, 0xFF)
+                                                                N = r >= 128 and 1 or 0
+                                                                Z = r == 0 and 1 or 0
+                                                            else
+                                                                if op == 0xD6 then
+                                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 4
+                                                                    local v = band(mem[ea] - 1, 0xFF)
+                                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0xD8 then
+                                                                        D = 0
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0xDE then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        else
+                                            if op == 0xE5 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                local m = mem[ea]
+                                                local s = A - m - (1 - C)
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s >= 0 and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0xE1 then
+                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    PC = PC + 2
+                                                    cyc = 6
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 else
-                                    PC = PC + 1
-                                    cyc = 2
+                                    if op < 0xEE then
+                                        if op == 0xE9 then
+                                            local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 2
+                                            local m = iv
+                                            local s = A - m - (1 - C)
+                                            local r = band(s, 0xFF)
+                                            V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                            C = s >= 0 and 1 or 0
+                                            A = r
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                        else
+                                            if op == 0xEA then
+                                                
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                if op == 0xED then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0xEC then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local s = X - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op < 0xFD then
+                                            if op == 0xF5 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                local m = mem[ea]
+                                                local s = A - m - (1 - C)
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s >= 0 and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0xF9 then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0xEE then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
+                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0xF6 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local v = band(mem[ea] + 1, 0xFF)
+                                                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                            N = v >= 128 and 1 or 0
+                                                            Z = v == 0 and 1 or 0
+                                                        else
+                                                            if op == 0xF1 then
+                                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 2
+                                                                cyc = 5
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                local s = A - m - (1 - C)
+                                                                local r = band(s, 0xFF)
+                                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                                C = s >= 0 and 1 or 0
+                                                                A = r
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0xF8 then
+                                                                    D = 1
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        else
+                                            if op == 0xFE then
+                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                local ea = band(base + X, 0xFFFF)
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                N = v >= 128 and 1 or 0
+                                                Z = v == 0 and 1 or 0
+                                            else
+                                                if op == 0xFD then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1871,14 +1871,13 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
             end
         end
         cycles = cycles + cyc
-        fast = fast + cyc
         instrs = instrs + 1
-        if jmpself then
-            self._jmpSelfDetected = true
-            reason = "jmpself"
-            break
-        end
-        if io then
+        if jmpself or io then
+            if jmpself then
+                self._jmpSelfDetected = true
+                reason = "jmpself"
+                break
+            end
             io = false
             if self.cyclesToHalt > 0 or self.irqRequested or self.nmiRaised then reason = "io"; break end
         end
@@ -1887,6 +1886,1870 @@ function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
     self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP = A, X, Y, PC, SP
     self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL = C, Z, I, D
     self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN = B, U, V, N
-    self._cpuCycleBase = self._cpuCycleBase + fast
+    self._cpuCycleBase = self._cpuCycleBase + (cycles - c0)
+    return cycles, instrs, reason
+end
+
+-- CPU:runLine(budget): CPU:run for the main loop, without the instruction
+-- limit, stop PCs and SP exit (fewer checks per instruction).
+function CPU:runLine(budget)
+    local cycles, instrs = 0, 0
+    if self.nmiRaised or self.irqRequested then
+        local nmi = self.nmiRaised
+        cycles = self:emulate()
+        if not nmi then instrs = 1 end
+        if self._jmpSelfDetected then return cycles, instrs, "jmpself" end
+        if self.cyclesToHalt > 0 then return cycles, instrs, "io" end
+    end
+    local c0 = cycles
+    local mem, pg = self.mem, self.prgPages
+    local A, X, Y, PC, SP = self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP
+    local C, Z, I, D = self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL
+    local B, U, V, N = self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN
+    local reason = "budget"
+    local io, jmpself = false, false
+    if not self._ioCount then self._ioCount = 0 end
+    local lw = -1
+    local bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = -1
+    local jT, jI, jO, jA, jX, jY, jS, jC, jZ, jN, jV, jF, jD = -1
+    while cycles < budget do
+        local po = PC % 8192
+        local pt = pg[PC - po]
+        local op = (pt and pt[po]) or LOAD(self, PC)
+        local cyc
+        if op < 0xA6 then
+            if op < 0x69 then
+                if op < 0x31 then
+                    if op == 0x10 then
+                        if N == 0 then
+                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                        if off > 127 then off = off - 256 end
+                        local bp = PC + 2
+                        local np = band(bp + off, 0xFFFF)
+                        PC = np
+                        if off < 0 then
+                        local ioc = self._ioCount
+                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                        else
+                        PC = PC + 2
+                        cyc = 2
+                        end
+                    else
+                        if op < 0x25 then
+                            if op < 0x21 then
+                                if op == 0x18 then
+                                    C = 0
+                                    PC = PC + 1
+                                    cyc = 2
+                                else
+                                    if op < 0x0D then
+                                        if op == 0x0A then
+                                            C = band(rshift(A, 7), 1)
+                                            A = band(lshift(A, 1), 0xFF)
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x05 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                A = bor(A, mem[ea])
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x06 then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    PC = PC + 2
+                                                    cyc = 3
+                                                    local v = mem[ea]
+                                                    C = band(rshift(v, 7), 1)
+                                                    v = band(lshift(v, 1), 0xFF)
+                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x09 then
+                                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                        PC = PC + 2
+                                                        cyc = 2
+                                                        A = bor(A, iv)
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x08 then
+                                                            B = 1
+                                                            local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
+                                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                            SP = band(SP - 1, 0xFF)
+                                                            PC = PC + 1
+                                                            cyc = 3
+                                                        else
+                                                            if op == 0x00 then
+                                                                PC = PC + 2
+                                                                local pv = band(rshift(PC, 8), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                local pv = band(band(PC, 0xFF), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                B = 1
+                                                                local pv = band(bor(C, lshift(Z, 1), lshift(I, 2), lshift(D, 3), lshift(B, 4), lshift(U, 5), lshift(V, 6), lshift(N, 7)), 0xFF)
+                                                                if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                                                SP = band(SP - 1, 0xFF)
+                                                                I = 1
+                                                                PC = ((pg[(0xFFFE) - (0xFFFE) % 8192] or NONE)[(0xFFFE) % 8192] or LOAD(self, 0xFFFE)) + ((pg[(0xFFFF) - (0xFFFF) % 8192] or NONE)[(0xFFFF) % 8192] or LOAD(self, 0xFFFF)) * 256
+                                                                cyc = 7
+                                                            else
+                                                                if op == 0x01 then
+                                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                    PC = PC + 2
+                                                                    cyc = 6
+                                                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op == 0x20 then
+                                            local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 2
+                                            local pv = band(rshift(PC, 8), 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            local pv = band(band(PC, 0xFF), 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            PC = np
+                                            cyc = 6
+                                        else
+                                            if op == 0x11 then
+                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                local ea = band(base + Y, 0xFFFF)
+                                                PC = PC + 2
+                                                cyc = 5
+                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x1D then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op < 0x15 then
+                                                        if op == 0x0D then
+                                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x0E then
+                                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                PC = PC + 3
+                                                                cyc = 4
+                                                                local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                C = band(rshift(v, 7), 1)
+                                                                v = band(lshift(v, 1), 0xFF)
+                                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                N = v >= 128 and 1 or 0
+                                                                Z = v == 0 and 1 or 0
+                                                            else
+                                                                PC = PC + 1
+                                                                cyc = 2
+                                                            end
+                                                        end
+                                                    else
+                                                        if op == 0x19 then
+                                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            local ea = band(base + Y, 0xFFFF)
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = bor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x15 then
+                                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                PC = PC + 2
+                                                                cyc = 4
+                                                                A = bor(A, mem[ea])
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0x16 then
+                                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 4
+                                                                    local v = mem[ea]
+                                                                    C = band(rshift(v, 7), 1)
+                                                                    v = band(lshift(v, 1), 0xFF)
+                                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x1E then
+                                                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                        local ea = band(base + X, 0xFFFF)
+                                                                        PC = PC + 3
+                                                                        cyc = 4
+                                                                        local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                        C = band(rshift(v, 7), 1)
+                                                                        v = band(lshift(v, 1), 0xFF)
+                                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                        N = v >= 128 and 1 or 0
+                                                                        Z = v == 0 and 1 or 0
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            else
+                                if op == 0x24 then
+                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    PC = PC + 2
+                                    cyc = 3
+                                    local m = mem[ea]
+                                    V = band(rshift(m, 6), 1)
+                                    N = band(rshift(m, 7), 1)
+                                    Z = band(A, m) == 0 and 1 or 0
+                                else
+                                    if op == 0x21 then
+                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                        PC = PC + 2
+                                        cyc = 6
+                                        A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        PC = PC + 1
+                                        cyc = 2
+                                    end
+                                end
+                            end
+                        else
+                            if op == 0x29 then
+                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 2
+                                A = band(A, iv)
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
+                                if op < 0x2C then
+                                    if op == 0x26 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = mem[ea]
+                                        local c = C
+                                        C = band(rshift(v, 7), 1)
+                                        v = band(lshift(v, 1) + c, 0xFF)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
+                                    else
+                                        if op == 0x2A then
+                                            local c = C
+                                            C = band(rshift(A, 7), 1)
+                                            A = band(lshift(A, 1) + c, 0xFF)
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x25 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                A = band(A, mem[ea])
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x28 then
+                                                    SP = band(SP + 1, 0xFF)
+                                                    local st = mem[0x100 + SP]
+                                                    C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
+                                                    B = 0
+                                                    U = 1
+                                                    PC = PC + 1
+                                                    cyc = 4
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                else
+                                    if op == 0x2C then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        PC = PC + 3
+                                        cyc = 4
+                                        local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        V = band(rshift(m, 6), 1)
+                                        N = band(rshift(m, 7), 1)
+                                        Z = band(A, m) == 0 and 1 or 0
+                                    else
+                                        if op == 0x30 then
+                                            if N ~= 0 then
+                                            local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            if off > 127 then off = off - 256 end
+                                            local bp = PC + 2
+                                            local np = band(bp + off, 0xFFFF)
+                                            PC = np
+                                            if off < 0 then
+                                            local ioc = self._ioCount
+                                            if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                            bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                            end
+                                            if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                            else
+                                            PC = PC + 2
+                                            cyc = 2
+                                            end
+                                        else
+                                            if op == 0x2E then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                local c = C
+                                                C = band(rshift(v, 7), 1)
+                                                v = band(lshift(v, 1) + c, 0xFF)
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                N = v >= 128 and 1 or 0
+                                                Z = v == 0 and 1 or 0
+                                            else
+                                                if op == 0x2D then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                else
+                    if op == 0x4C then
+                        local np = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                        if np == PC then jmpself = true elseif np < PC and PC - np < 256 then
+                        local ioc = self._ioCount
+                        if np == jT and lw < jI and ioc == jO and A == jA and X == jX and Y == jY and SP == jS and C == jC and Z == jZ and N == jN and V == jV and I == jF and D == jD then jmpself = not self.noIdle end
+                        jT, jI, jO, jA, jX, jY, jS, jC, jZ, jN, jV, jF, jD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        PC = np
+                        cyc = 3
+                    else
+                        if op < 0x61 then
+                            if op == 0x4A then
+                                C = band(A, 1)
+                                A = rshift(A, 1)
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
+                            else
+                                if op == 0x60 then
+                                    SP = band(SP + 1, 0xFF)
+                                    local lo = mem[0x100 + SP]
+                                    SP = band(SP + 1, 0xFF)
+                                    local hi = mem[0x100 + SP]
+                                    PC = bor(lo, lshift(hi, 8)) + 1
+                                    cyc = 6
+                                else
+                                    if op < 0x49 then
+                                        if op == 0x48 then
+                                            local pv = band(A, 0xFF)
+                                            if mem[0x100 + SP] ~= pv then lw = instrs; mem[0x100 + SP] = pv end
+                                            SP = band(SP - 1, 0xFF)
+                                            PC = PC + 1
+                                            cyc = 3
+                                        else
+                                            if op < 0x3D then
+                                                if op == 0x38 then
+                                                    C = 1
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0x36 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        local v = mem[ea]
+                                                        local c = C
+                                                        C = band(rshift(v, 7), 1)
+                                                        v = band(lshift(v, 1) + c, 0xFF)
+                                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x35 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            A = band(A, mem[ea])
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x39 then
+                                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 3
+                                                                cyc = 4
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0x31 then
+                                                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                    local ea = band(base + Y, 0xFFFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 5
+                                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                    A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x46 then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    PC = PC + 2
+                                                    cyc = 3
+                                                    local v = mem[ea]
+                                                    C = band(v, 1)
+                                                    v = rshift(v, 1)
+                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x45 then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                        PC = PC + 2
+                                                        cyc = 3
+                                                        A = bxor(A, mem[ea])
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x3D then
+                                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            local ea = band(base + X, 0xFFFF)
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = band(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x40 then
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local st = mem[0x100 + SP]
+                                                                C = band(st, 1); Z = band(rshift(st, 1), 1); I = band(rshift(st, 2), 1); D = band(rshift(st, 3), 1); B = band(rshift(st, 4), 1); U = band(rshift(st, 5), 1); V = band(rshift(st, 6), 1); N = band(rshift(st, 7), 1)
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local lo = mem[0x100 + SP]
+                                                                SP = band(SP + 1, 0xFF)
+                                                                local hi = mem[0x100 + SP]
+                                                                PC = bor(lo, lshift(hi, 8))
+                                                                cyc = 6
+                                                            else
+                                                                if op == 0x3E then
+                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                    local ea = band(base + X, 0xFFFF)
+                                                                    PC = PC + 3
+                                                                    cyc = 4
+                                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                    local c = C
+                                                                    C = band(rshift(v, 7), 1)
+                                                                    v = band(lshift(v, 1) + c, 0xFF)
+                                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x41 then
+                                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                        PC = PC + 2
+                                                                        cyc = 6
+                                                                        A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                        N = A >= 128 and 1 or 0
+                                                                        Z = A == 0 and 1 or 0
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op == 0x50 then
+                                            if V == 0 then
+                                            local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            if off > 127 then off = off - 256 end
+                                            local bp = PC + 2
+                                            local np = band(bp + off, 0xFFFF)
+                                            PC = np
+                                            if off < 0 then
+                                            local ioc = self._ioCount
+                                            if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                            bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                            end
+                                            if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                            else
+                                            PC = PC + 2
+                                            cyc = 2
+                                            end
+                                        else
+                                            if op == 0x49 then
+                                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 2
+                                                A = bxor(A, iv)
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x55 then
+                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    PC = PC + 2
+                                                    cyc = 4
+                                                    A = bxor(A, mem[ea])
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x4D then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x51 then
+                                                            local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                            local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                            local ea = band(base + Y, 0xFFFF)
+                                                            PC = PC + 2
+                                                            cyc = 5
+                                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                            A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            if op == 0x58 then
+                                                                I = 0
+                                                                PC = PC + 1
+                                                                cyc = 2
+                                                            else
+                                                                if op == 0x5D then
+                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                    local ea = band(base + X, 0xFFFF)
+                                                                    PC = PC + 3
+                                                                    cyc = 4
+                                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                    A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                    N = A >= 128 and 1 or 0
+                                                                    Z = A == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0x4E then
+                                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                        PC = PC + 3
+                                                                        cyc = 4
+                                                                        local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                        C = band(v, 1)
+                                                                        v = rshift(v, 1)
+                                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                        N = v >= 128 and 1 or 0
+                                                                        Z = v == 0 and 1 or 0
+                                                                    else
+                                                                        if op == 0x56 then
+                                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                            PC = PC + 2
+                                                                            cyc = 4
+                                                                            local v = mem[ea]
+                                                                            C = band(v, 1)
+                                                                            v = rshift(v, 1)
+                                                                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                            N = v >= 128 and 1 or 0
+                                                                            Z = v == 0 and 1 or 0
+                                                                        else
+                                                                            if op == 0x59 then
+                                                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                                local ea = band(base + Y, 0xFFFF)
+                                                                                PC = PC + 3
+                                                                                cyc = 4
+                                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                                A = bxor(A, ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)))
+                                                                                N = A >= 128 and 1 or 0
+                                                                                Z = A == 0 and 1 or 0
+                                                                            else
+                                                                                if op == 0x5E then
+                                                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                                                    local ea = band(base + X, 0xFFFF)
+                                                                                    PC = PC + 3
+                                                                                    cyc = 4
+                                                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                                    C = band(v, 1)
+                                                                                    v = rshift(v, 1)
+                                                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                                                    N = v >= 128 and 1 or 0
+                                                                                    Z = v == 0 and 1 or 0
+                                                                                else
+                                                                                    PC = PC + 1
+                                                                                    cyc = 2
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            if op == 0x65 then
+                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 3
+                                local m = mem[ea]
+                                local s = m + A + C
+                                local r = band(s, 0xFF)
+                                V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                C = s > 0xFF and 1 or 0
+                                A = r
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
+                                if op == 0x68 then
+                                    SP = band(SP + 1, 0xFF)
+                                    local v = mem[0x100 + SP]
+                                    A = v
+                                    N = A >= 128 and 1 or 0
+                                    Z = A == 0 and 1 or 0
+                                    PC = PC + 1
+                                    cyc = 4
+                                else
+                                    if op == 0x66 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = mem[ea]
+                                        local c = C
+                                        C = band(v, 1)
+                                        v = rshift(v, 1) + lshift(c, 7)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
+                                    else
+                                        if op == 0x61 then
+                                            local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                            local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                            PC = PC + 2
+                                            cyc = 6
+                                            local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            local s = m + A + C
+                                            local r = band(s, 0xFF)
+                                            V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                            C = s > 0xFF and 1 or 0
+                                            A = r
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                        else
+                                            PC = PC + 1
+                                            cyc = 2
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                if op == 0xA5 then
+                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                    PC = PC + 2
+                    cyc = 3
+                    A = mem[ea]
+                    N = A >= 128 and 1 or 0
+                    Z = A == 0 and 1 or 0
+                else
+                    if op < 0x8A then
+                        if op == 0x85 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            if mem[ea] ~= A then lw = instrs; mem[ea] = A end
+                        else
+                            if op == 0x88 then
+                                Y = band(Y - 1, 0xFF)
+                                N = Y >= 128 and 1 or 0
+                                Z = Y == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
+                            else
+                                if op < 0x7D then
+                                    if op == 0x69 then
+                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 2
+                                        local m = iv
+                                        local s = m + A + C
+                                        local r = band(s, 0xFF)
+                                        V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                        C = s > 0xFF and 1 or 0
+                                        A = r
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op < 0x71 then
+                                            if op < 0x6D then
+                                                if op == 0x6A then
+                                                    local c = C
+                                                    C = band(A, 1)
+                                                    A = rshift(A, 1) + lshift(c, 7)
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0x6C then
+                                                        local a = self:load(PC + 1) + self:load(PC + 2) * 256
+                                                        if band(a, 0xFF) == 0xFF then PC = bor(self:load(a), lshift(self:load(band(a, 0xFF00)), 8)) else PC = bor(self:load(a), lshift(self:load(a + 1), 8)) end
+                                                        cyc = 5
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x70 then
+                                                    if V ~= 0 then
+                                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    if off > 127 then off = off - 256 end
+                                                    local bp = PC + 2
+                                                    local np = band(bp + off, 0xFFFF)
+                                                    PC = np
+                                                    if off < 0 then
+                                                    local ioc = self._ioCount
+                                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                                    end
+                                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                                    else
+                                                    PC = PC + 2
+                                                    cyc = 2
+                                                    end
+                                                else
+                                                    if op == 0x6D then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        local s = m + A + C
+                                                        local r = band(s, 0xFF)
+                                                        V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                        C = s > 0xFF and 1 or 0
+                                                        A = r
+                                                        N = A >= 128 and 1 or 0
+                                                        Z = A == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x6E then
+                                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                            PC = PC + 3
+                                                            cyc = 4
+                                                            local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                            local c = C
+                                                            C = band(v, 1)
+                                                            v = rshift(v, 1) + lshift(c, 7)
+                                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                            if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                            else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                            N = v >= 128 and 1 or 0
+                                                            Z = v == 0 and 1 or 0
+                                                        else
+                                                            PC = PC + 1
+                                                            cyc = 2
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        else
+                                            if op < 0x78 then
+                                                if op == 0x71 then
+                                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 2
+                                                    cyc = 5
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = m + A + C
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s > 0xFF and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x76 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        local v = mem[ea]
+                                                        local c = C
+                                                        C = band(v, 1)
+                                                        v = rshift(v, 1) + lshift(c, 7)
+                                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0x75 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local m = mem[ea]
+                                                            local s = m + A + C
+                                                            local r = band(s, 0xFF)
+                                                            V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                            C = s > 0xFF and 1 or 0
+                                                            A = r
+                                                            N = A >= 128 and 1 or 0
+                                                            Z = A == 0 and 1 or 0
+                                                        else
+                                                            PC = PC + 1
+                                                            cyc = 2
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0x79 then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = m + A + C
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s > 0xFF and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0x78 then
+                                                        I = 1
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                else
+                                    if op == 0x86 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        if mem[ea] ~= X then lw = instrs; mem[ea] = X end
+                                    else
+                                        if op == 0x84 then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 3
+                                            if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
+                                        else
+                                            if op == 0x7D then
+                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                local ea = band(base + X, 0xFFFF)
+                                                PC = PC + 3
+                                                cyc = 4
+                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                local s = m + A + C
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bnot(bxor(A, m)), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s > 0xFF and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0x7E then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local v = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local c = C
+                                                    C = band(v, 1)
+                                                    v = rshift(v, 1) + lshift(c, 7)
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    if op == 0x81 then
+                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                        PC = PC + 2
+                                                        cyc = 6
+                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                        if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                                        else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        if op < 0x9A then
+                            if op < 0x91 then
+                                if op == 0x8D then
+                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                    PC = PC + 3
+                                    cyc = 4
+                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                    else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                else
+                                    if op == 0x90 then
+                                        if C == 0 then
+                                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        if off > 127 then off = off - 256 end
+                                        local bp = PC + 2
+                                        local np = band(bp + off, 0xFFFF)
+                                        PC = np
+                                        if off < 0 then
+                                        local ioc = self._ioCount
+                                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                        end
+                                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                        else
+                                        PC = PC + 2
+                                        cyc = 2
+                                        end
+                                    else
+                                        if op == 0x8A then
+                                            A = X
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0x8E then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= X then lw = instrs; mem[ra] = X end
+                                                else lw = instrs; STORE(self, ea, X, cycles + cyc); io = true end
+                                            else
+                                                if op == 0x8C then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= Y then lw = instrs; mem[ra] = Y end
+                                                    else lw = instrs; STORE(self, ea, Y, cycles + cyc); io = true end
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            else
+                                if op == 0x99 then
+                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                    local ea = band(base + Y, 0xFFFF)
+                                    PC = PC + 3
+                                    cyc = 5
+                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                    if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                    else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                else
+                                    if op == 0x98 then
+                                        A = Y
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                        PC = PC + 1
+                                        cyc = 2
+                                    else
+                                        if op == 0x91 then
+                                            local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                            local ea = band(base + Y, 0xFFFF)
+                                            PC = PC + 2
+                                            cyc = 6
+                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                            if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                            else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                                        else
+                                            if op == 0x95 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                if mem[ea] ~= A then lw = instrs; mem[ea] = A end
+                                            else
+                                                if op == 0x94 then
+                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    PC = PC + 2
+                                                    cyc = 4
+                                                    if mem[ea] ~= Y then lw = instrs; mem[ea] = Y end
+                                                else
+                                                    if op == 0x96 then
+                                                        local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
+                                                        PC = PC + 2
+                                                        cyc = 4
+                                                        if mem[ea] ~= X then lw = instrs; mem[ea] = X end
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            if op == 0x9D then
+                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                local ea = band(base + X, 0xFFFF)
+                                PC = PC + 3
+                                cyc = 5
+                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                if mem[ra] ~= A then lw = instrs; mem[ra] = A end
+                                else lw = instrs; STORE(self, ea, A, cycles + cyc); io = true end
+                            else
+                                if op == 0xA0 then
+                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    PC = PC + 2
+                                    cyc = 2
+                                    Y = iv
+                                    N = Y >= 128 and 1 or 0
+                                    Z = Y == 0 and 1 or 0
+                                else
+                                    if op == 0xA2 then
+                                        local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 2
+                                        X = iv
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xA4 then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 3
+                                            Y = mem[ea]
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0x9A then
+                                                SP = X
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                if op == 0xA1 then
+                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    PC = PC + 2
+                                                    cyc = 6
+                                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            if op < 0xD1 then
+                if op < 0xC6 then
+                    if op < 0xBA then
+                        if op < 0xB1 then
+                            if op < 0xAC then
+                                if op == 0xA9 then
+                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    PC = PC + 2
+                                    cyc = 2
+                                    A = iv
+                                    N = A >= 128 and 1 or 0
+                                    Z = A == 0 and 1 or 0
+                                else
+                                    if op == 0xA6 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        X = mem[ea]
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xA8 then
+                                            Y = A
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                            PC = PC + 1
+                                            cyc = 2
+                                        else
+                                            if op == 0xAA then
+                                                X = A
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                PC = PC + 1
+                                                cyc = 2
+                                            end
+                                        end
+                                    end
+                                end
+                            else
+                                if op == 0xB0 then
+                                    if C ~= 0 then
+                                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    if off > 127 then off = off - 256 end
+                                    local bp = PC + 2
+                                    local np = band(bp + off, 0xFFFF)
+                                    PC = np
+                                    if off < 0 then
+                                    local ioc = self._ioCount
+                                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                                    end
+                                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                                    else
+                                    PC = PC + 2
+                                    cyc = 2
+                                    end
+                                else
+                                    if op == 0xAD then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        PC = PC + 3
+                                        cyc = 4
+                                        A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op == 0xAC then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 3
+                                            cyc = 4
+                                            Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xAE then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                            else
+                                                PC = PC + 1
+                                                cyc = 2
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            if op == 0xB5 then
+                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                PC = PC + 2
+                                cyc = 4
+                                A = mem[ea]
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
+                                if op == 0xB1 then
+                                    local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                    local ea = band(base + Y, 0xFFFF)
+                                    PC = PC + 2
+                                    cyc = 5
+                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                    A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                    N = A >= 128 and 1 or 0
+                                    Z = A == 0 and 1 or 0
+                                else
+                                    if op == 0xB9 then
+                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        local ea = band(base + Y, 0xFFFF)
+                                        PC = PC + 3
+                                        cyc = 4
+                                        if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                        A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = A >= 128 and 1 or 0
+                                        Z = A == 0 and 1 or 0
+                                    else
+                                        if op == 0xB4 then
+                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                            PC = PC + 2
+                                            cyc = 4
+                                            Y = mem[ea]
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xB6 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + Y, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                X = mem[ea]
+                                                N = X >= 128 and 1 or 0
+                                                Z = X == 0 and 1 or 0
+                                            else
+                                                if op == 0xB8 then
+                                                    V = 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        if op == 0xC5 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            local s = A - mem[ea]
+                            C = s >= 0 and 1 or 0
+                            local r = band(s, 0xFF)
+                            N = r >= 128 and 1 or 0
+                            Z = r == 0 and 1 or 0
+                        else
+                            if op == 0xBD then
+                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                local ea = band(base + X, 0xFFFF)
+                                PC = PC + 3
+                                cyc = 4
+                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                A = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                N = A >= 128 and 1 or 0
+                                Z = A == 0 and 1 or 0
+                            else
+                                if op == 0xC0 then
+                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    PC = PC + 2
+                                    cyc = 2
+                                    local s = Y - iv
+                                    C = s >= 0 and 1 or 0
+                                    local r = band(s, 0xFF)
+                                    N = r >= 128 and 1 or 0
+                                    Z = r == 0 and 1 or 0
+                                else
+                                    if op == 0xBE then
+                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                        local ea = band(base + Y, 0xFFFF)
+                                        PC = PC + 3
+                                        cyc = 4
+                                        X = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                        N = X >= 128 and 1 or 0
+                                        Z = X == 0 and 1 or 0
+                                    else
+                                        if op == 0xBC then
+                                            local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            local ea = band(base + X, 0xFFFF)
+                                            PC = PC + 3
+                                            cyc = 4
+                                            if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                            Y = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                            N = Y >= 128 and 1 or 0
+                                            Z = Y == 0 and 1 or 0
+                                        else
+                                            if op == 0xC4 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                local s = Y - mem[ea]
+                                                C = s >= 0 and 1 or 0
+                                                local r = band(s, 0xFF)
+                                                N = r >= 128 and 1 or 0
+                                                Z = r == 0 and 1 or 0
+                                            else
+                                                if op == 0xBA then
+                                                    X = SP
+                                                    N = X >= 128 and 1 or 0
+                                                    Z = X == 0 and 1 or 0
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                else
+                                                    if op == 0xC1 then
+                                                        local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                        local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                        PC = PC + 2
+                                                        cyc = 6
+                                                        local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                else
+                    if op == 0xD0 then
+                        if Z == 0 then
+                        local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                        if off > 127 then off = off - 256 end
+                        local bp = PC + 2
+                        local np = band(bp + off, 0xFFFF)
+                        PC = np
+                        if off < 0 then
+                        local ioc = self._ioCount
+                        if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                        bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                        end
+                        if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                        else
+                        PC = PC + 2
+                        cyc = 2
+                        end
+                    else
+                        if op == 0xCA then
+                            X = band(X - 1, 0xFF)
+                            N = X >= 128 and 1 or 0
+                            Z = X == 0 and 1 or 0
+                            PC = PC + 1
+                            cyc = 2
+                        else
+                            if op == 0xC8 then
+                                Y = band(Y + 1, 0xFF)
+                                N = Y >= 128 and 1 or 0
+                                Z = Y == 0 and 1 or 0
+                                PC = PC + 1
+                                cyc = 2
+                            else
+                                if op == 0xC9 then
+                                    local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                    PC = PC + 2
+                                    cyc = 2
+                                    local s = A - iv
+                                    C = s >= 0 and 1 or 0
+                                    local r = band(s, 0xFF)
+                                    N = r >= 128 and 1 or 0
+                                    Z = r == 0 and 1 or 0
+                                else
+                                    if op == 0xC6 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local v = band(mem[ea] - 1, 0xFF)
+                                        if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                        N = v >= 128 and 1 or 0
+                                        Z = v == 0 and 1 or 0
+                                    else
+                                        if op == 0xCE then
+                                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                            PC = PC + 3
+                                            cyc = 4
+                                            local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
+                                            if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                            if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                            else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                            N = v >= 128 and 1 or 0
+                                            Z = v == 0 and 1 or 0
+                                        else
+                                            if op == 0xCD then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                C = s >= 0 and 1 or 0
+                                                local r = band(s, 0xFF)
+                                                N = r >= 128 and 1 or 0
+                                                Z = r == 0 and 1 or 0
+                                            else
+                                                if op == 0xCC then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local s = Y - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    C = s >= 0 and 1 or 0
+                                                    local r = band(s, 0xFF)
+                                                    N = r >= 128 and 1 or 0
+                                                    Z = r == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                if op == 0xF0 then
+                    if Z ~= 0 then
+                    local off = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                    if off > 127 then off = off - 256 end
+                    local bp = PC + 2
+                    local np = band(bp + off, 0xFFFF)
+                    PC = np
+                    if off < 0 then
+                    local ioc = self._ioCount
+                    if np == bT and lw < bI and ioc == bO and A == bA and X == bX and Y == bY and SP == bS and C == bC and Z == bZ and N == bN and V == bV and I == bF and D == bD then jmpself = not self.noIdle end
+                    bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = np, instrs, ioc, A, X, Y, SP, C, Z, N, V, I, D
+                    end
+                    if band(bp, 0xFF00) ~= band(np, 0xFF00) then cyc = 4 else cyc = 3 end
+                    else
+                    PC = PC + 2
+                    cyc = 2
+                    end
+                else
+                    if op == 0xE8 then
+                        X = band(X + 1, 0xFF)
+                        N = X >= 128 and 1 or 0
+                        Z = X == 0 and 1 or 0
+                        PC = PC + 1
+                        cyc = 2
+                    else
+                        if op == 0xE6 then
+                            local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                            PC = PC + 2
+                            cyc = 3
+                            local v = band(mem[ea] + 1, 0xFF)
+                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                            N = v >= 128 and 1 or 0
+                            Z = v == 0 and 1 or 0
+                        else
+                            if op == 0xE0 then
+                                local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                PC = PC + 2
+                                cyc = 2
+                                local s = X - iv
+                                C = s >= 0 and 1 or 0
+                                local r = band(s, 0xFF)
+                                N = r >= 128 and 1 or 0
+                                Z = r == 0 and 1 or 0
+                            else
+                                if op < 0xE9 then
+                                    if op == 0xE4 then
+                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                        PC = PC + 2
+                                        cyc = 3
+                                        local s = X - mem[ea]
+                                        C = s >= 0 and 1 or 0
+                                        local r = band(s, 0xFF)
+                                        N = r >= 128 and 1 or 0
+                                        Z = r == 0 and 1 or 0
+                                    else
+                                        if op < 0xE1 then
+                                            if op < 0xDE then
+                                                if op == 0xDD then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    C = s >= 0 and 1 or 0
+                                                    local r = band(s, 0xFF)
+                                                    N = r >= 128 and 1 or 0
+                                                    Z = r == 0 and 1 or 0
+                                                else
+                                                    if op == 0xD9 then
+                                                        local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        local ea = band(base + Y, 0xFFFF)
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                        local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        if op == 0xD5 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local s = A - mem[ea]
+                                                            C = s >= 0 and 1 or 0
+                                                            local r = band(s, 0xFF)
+                                                            N = r >= 128 and 1 or 0
+                                                            Z = r == 0 and 1 or 0
+                                                        else
+                                                            if op == 0xD1 then
+                                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 2
+                                                                cyc = 5
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                local s = A - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                C = s >= 0 and 1 or 0
+                                                                local r = band(s, 0xFF)
+                                                                N = r >= 128 and 1 or 0
+                                                                Z = r == 0 and 1 or 0
+                                                            else
+                                                                if op == 0xD6 then
+                                                                    local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                                    PC = PC + 2
+                                                                    cyc = 4
+                                                                    local v = band(mem[ea] - 1, 0xFF)
+                                                                    if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                                    N = v >= 128 and 1 or 0
+                                                                    Z = v == 0 and 1 or 0
+                                                                else
+                                                                    if op == 0xD8 then
+                                                                        D = 0
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    else
+                                                                        PC = PC + 1
+                                                                        cyc = 2
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            else
+                                                if op == 0xDE then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) - 1, 0xFF)
+                                                    if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                    if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                    else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                    N = v >= 128 and 1 or 0
+                                                    Z = v == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        else
+                                            if op == 0xE5 then
+                                                local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                PC = PC + 2
+                                                cyc = 3
+                                                local m = mem[ea]
+                                                local s = A - m - (1 - C)
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s >= 0 and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0xE1 then
+                                                    local zp = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                    local ea = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                    PC = PC + 2
+                                                    cyc = 6
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                else
+                                    if op < 0xEE then
+                                        if op == 0xE9 then
+                                            local iv = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                            PC = PC + 2
+                                            cyc = 2
+                                            local m = iv
+                                            local s = A - m - (1 - C)
+                                            local r = band(s, 0xFF)
+                                            V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                            C = s >= 0 and 1 or 0
+                                            A = r
+                                            N = A >= 128 and 1 or 0
+                                            Z = A == 0 and 1 or 0
+                                        else
+                                            if op == 0xEA then
+                                                
+                                                PC = PC + 1
+                                                cyc = 2
+                                            else
+                                                if op == 0xED then
+                                                    local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0xEC then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local s = X - ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                        C = s >= 0 and 1 or 0
+                                                        local r = band(s, 0xFF)
+                                                        N = r >= 128 and 1 or 0
+                                                        Z = r == 0 and 1 or 0
+                                                    else
+                                                        PC = PC + 1
+                                                        cyc = 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    else
+                                        if op < 0xFD then
+                                            if op == 0xF5 then
+                                                local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                PC = PC + 2
+                                                cyc = 4
+                                                local m = mem[ea]
+                                                local s = A - m - (1 - C)
+                                                local r = band(s, 0xFF)
+                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                C = s >= 0 and 1 or 0
+                                                A = r
+                                                N = A >= 128 and 1 or 0
+                                                Z = A == 0 and 1 or 0
+                                            else
+                                                if op == 0xF9 then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + Y, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    if op == 0xEE then
+                                                        local ea = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                        PC = PC + 3
+                                                        cyc = 4
+                                                        local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
+                                                        if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                        if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                        else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                        N = v >= 128 and 1 or 0
+                                                        Z = v == 0 and 1 or 0
+                                                    else
+                                                        if op == 0xF6 then
+                                                            local ea = band(((pt and pt[po + 1]) or LOAD(self, PC + 1)) + X, 0xFF)
+                                                            PC = PC + 2
+                                                            cyc = 4
+                                                            local v = band(mem[ea] + 1, 0xFF)
+                                                            if mem[ea] ~= v then lw = instrs; mem[ea] = v end
+                                                            N = v >= 128 and 1 or 0
+                                                            Z = v == 0 and 1 or 0
+                                                        else
+                                                            if op == 0xF1 then
+                                                                local zp = ((pt and pt[po + 1]) or LOAD(self, PC + 1))
+                                                                local base = mem[zp] + mem[band(zp + 1, 0xFF)] * 256
+                                                                local ea = band(base + Y, 0xFFFF)
+                                                                PC = PC + 2
+                                                                cyc = 5
+                                                                if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                                local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                                local s = A - m - (1 - C)
+                                                                local r = band(s, 0xFF)
+                                                                V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                                C = s >= 0 and 1 or 0
+                                                                A = r
+                                                                N = A >= 128 and 1 or 0
+                                                                Z = A == 0 and 1 or 0
+                                                            else
+                                                                if op == 0xF8 then
+                                                                    D = 1
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                else
+                                                                    PC = PC + 1
+                                                                    cyc = 2
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        else
+                                            if op == 0xFE then
+                                                local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                local ea = band(base + X, 0xFFFF)
+                                                PC = PC + 3
+                                                cyc = 4
+                                                local v = band(((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles)) + 1, 0xFF)
+                                                if ea < 0x2000 then local ra = band(ea, 0x7FF)
+                                                if mem[ra] ~= v then lw = instrs; mem[ra] = v end
+                                                else lw = instrs; STORE(self, ea, v, cycles + cyc); io = true end
+                                                N = v >= 128 and 1 or 0
+                                                Z = v == 0 and 1 or 0
+                                            else
+                                                if op == 0xFD then
+                                                    local base = ((pt and pt[po + 1]) or LOAD(self, PC + 1)) + ((pt and pt[po + 2]) or LOAD(self, PC + 2)) * 256
+                                                    local ea = band(base + X, 0xFFFF)
+                                                    PC = PC + 3
+                                                    cyc = 4
+                                                    if band(base, 0xFF00) ~= band(ea, 0xFF00) then cyc = cyc + 1 end
+                                                    local m = ((ea < 0x2000 and mem[band(ea, 0x7FF)]) or (pg[ea - ea % 8192] or NONE)[ea % 8192] or LOADC(self, ea, cycles))
+                                                    local s = A - m - (1 - C)
+                                                    local r = band(s, 0xFF)
+                                                    V = (band(band(bxor(A, m), bxor(A, r)), 0x80) ~= 0) and 1 or 0
+                                                    C = s >= 0 and 1 or 0
+                                                    A = r
+                                                    N = A >= 128 and 1 or 0
+                                                    Z = A == 0 and 1 or 0
+                                                else
+                                                    PC = PC + 1
+                                                    cyc = 2
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        cycles = cycles + cyc
+        instrs = instrs + 1
+        if jmpself or io then
+            if jmpself then
+                self._jmpSelfDetected = true
+                reason = "jmpself"
+                break
+            end
+            io = false
+            if self.cyclesToHalt > 0 or self.irqRequested or self.nmiRaised then reason = "io"; break end
+        end
+    end
+    self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP = A, X, Y, PC, SP
+    self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL = C, Z, I, D
+    self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN = B, U, V, N
+    self._cpuCycleBase = self._cpuCycleBase + (cycles - c0)
     return cycles, instrs, reason
 end

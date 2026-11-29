@@ -426,7 +426,7 @@ function FC:frame()
                     local left = FRAME_CYCLE_LIMIT - cycleCount
                     if left < budget then budget = left end
                     local n
-                    cycles, n = cpu:run(budget, 1e9)
+                    cycles, n = cpu:runLine(budget)
                     instr_count = instr_count + n
                 else
                     cycles = cpu:emulate()

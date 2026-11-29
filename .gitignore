@@ -17,3 +17,6 @@ WowFC_ROM_*/
 # DMC samples are rendered from game audio data: generate locally (tools/gen_dmc_samples.py)
 WowFC/Sound/dmc_*.wav
 WowFC/Utils/DMCMap_Generated.lua
+
+# Audio previews rendered from game audio (tools/apu_render.lua)
+audio_preview/

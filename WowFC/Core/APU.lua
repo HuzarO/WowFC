@@ -185,6 +185,25 @@ function APU:writeRegister(address, value)
     if type(address) ~= "number" or address < 0x4000 or address > 0x4017 then return end
     local v = band(tonumber(value) or 0, 0xFF)
 
+    -- Offline capture (tools/apu_render.lua renders it sample-exact): every
+    -- register write with its CPU cycle; a $4015 write that enables the DMC
+    -- also carries the sample bytes as they are mapped at that moment.
+    local cap = self.capture
+    if cap then
+        local cpu = self.nes and self.nes.cpu
+        local e = { cpu and (cpu._cpuCycleBase + (cpu._batchCycles or 0)) or 0, address, v }
+        if address == 0x4015 and band(v, 0x10) ~= 0 and cpu then
+            local d, bytes, a = self.dmc, {}, self.dmc.addr
+            for i = 1, d.len do
+                bytes[i] = cpu:load(a)
+                a = a + 1
+                if a > 0xFFFF then a = 0x8000 end
+            end
+            e[4] = bytes
+        end
+        cap[#cap + 1] = e
+    end
+
     if address <= 0x4003 then
         writePulse(self.pulse1, address - 0x4000, v)
     elseif address <= 0x4007 then

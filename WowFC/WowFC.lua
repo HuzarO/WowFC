@@ -90,7 +90,7 @@ function addon:OnInitialize()
     WowFCDB = WowFCDB or {}
     if WowFCDB.soundEnabled == nil then WowFCDB.soundEnabled = true end
     -- sound CVars left changed by a crash / forced quit while a game was running
-    if WowFCDB.savedSoundCVars or WowFCDB.savedGfxCVars then
+    if WowFCDB.savedSoundCVars or WowFCDB.savedGfxCVars or WowFCDB.savedLowLatency then
         self:RestoreWoWSound()
     end
 
@@ -277,6 +277,18 @@ function addon:OnInitialize()
             end
             print("|cff00ff00WowFC|r: gfx = " .. (WowFCDB.gfxDisabled and "off" or "on") ..
                 " (on: WoW render scale 50% while a game runs, restored afterwards). Usage: /fc gfx <on|off>")
+        elseif msg == "latency" then
+            -- /fc latency: WoW settings that add input lag
+            local function cv(n) local ok, v = pcall(GetCVar, n); return ok and v or "?" end
+            local llm = { ["0"] = "auto", ["1"] = "disabled", ["2"] = "built-in", ["3"] = "NVIDIA Reflex",
+                ["4"] = "Reflex + Boost", ["5"] = "Intel XeLL" }
+            print(string.format("|cff00ff00WowFC latency|r: V-Sync %s, triple buffering %s, Low Latency Mode %s%s",
+                cv("vsync") == "1" and "|cffff8800on|r" or "off",
+                cv("gxMaxFrameLatency") == "3" and "|cffff8800on|r" or "off",
+                llm[cv("LowLatencyMode")] or cv("LowLatencyMode"),
+                WowFCDB and WowFCDB.savedLowLatency and " (set by WowFC while playing)" or ""))
+            print("  Lowest input lag: Graphics > Vertical Sync off, Advanced > Triple Buffering off," ..
+                " Low Latency Mode Built-in or Reflex. The NES itself shows input 1 frame later (same as the console).")
         elseif msg:match("^accuracy") then
             -- /fc accuracy fast|compat: fast = NMI taken in the main loop with
             -- the PPU running + idle-loop skipping; compat = the old timing
@@ -580,9 +592,29 @@ end
 -- crash, at the next login.
 local LOW_GFX = { RenderScale = 0.5 }
 
+-- Input lag: while a game runs, WoW's Low Latency Mode "Disabled" (1) is
+-- switched to "Built-in" (2), which shortens the CPU->GPU frame queue.
+-- Auto-detect (0) and NVIDIA Reflex / Intel XeLL (3-5) are left as they are.
+-- Saved in WowFCDB so a crash still restores it at the next login.
+function addon:ApplyLowLatency(enable)
+    if not (GetCVar and SetCVar) then return end
+    WowFCDB = WowFCDB or {}
+    if enable then
+        if WowFCDB.savedLowLatency then return end
+        if GetCVar("LowLatencyMode") == "1" then
+            WowFCDB.savedLowLatency = "1"
+            pcall(SetCVar, "LowLatencyMode", "2")
+        end
+    elseif WowFCDB.savedLowLatency then
+        pcall(SetCVar, "LowLatencyMode", WowFCDB.savedLowLatency)
+        WowFCDB.savedLowLatency = nil
+    end
+end
+
 function addon:ApplyLowGraphics(enable)
     if not (GetCVar and SetCVar) then return end
     WowFCDB = WowFCDB or {}
+    self:ApplyLowLatency(enable)
     if enable then
         if WowFCDB.gfxDisabled or WowFCDB.savedGfxCVars then return end
         local saved = {}
@@ -1395,6 +1427,7 @@ function addon:ShowHelp()
     print(L["HELP_CMD_SOUND"] or "  |cffffff00/fc sound <on|off>|r Toggle sound")
     print(L["HELP_CMD_DEBUG"] or "  |cffffff00/fc debug|r      Runtime status")
     print("  |cffffff00/fc accuracy <fast|compat>|r  Emulation timing (compat = old, slower)")
+    print("  |cffffff00/fc latency|r  WoW settings that add input lag")
 end
 
 -- 事件注册

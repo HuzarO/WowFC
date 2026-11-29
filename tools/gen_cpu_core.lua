@@ -81,7 +81,7 @@ end
 local function write(op, v)
     if isZP(op) then return "if mem[ea] ~= " .. v .. " then lw = instrs; mem[ea] = " .. v .. " end" end
     return "if ea < 0x2000 then local ra = band(ea, 0x7FF)\nif mem[ra] ~= " .. v .. " then lw = instrs; mem[ra] = " .. v .. " end\n" ..
-        "else lw = instrs; STORE(self, ea, " .. v .. "); io = true end"
+        "else lw = instrs; STORE(self, ea, " .. v .. ", cycles + cyc); io = true end"
 end
 
 local function nz(v) return "N = " .. v .. " >= 128 and 1 or 0\nZ = " .. v .. " == 0 and 1 or 0" end
@@ -206,6 +206,42 @@ local function indent(s, n)
     local pad = string.rep("    ", n)
     return pad .. s:gsub("\n", "\n" .. pad)
 end
+-- Dispatch tree weighted by how often each opcode runs (tools/opcode_freq.lua,
+-- measured over the test ROMs): frequent opcodes are reached with fewer
+-- comparisons. A dominant opcode gets its own equality test first.
+local FREQ = {}
+do
+    local chunk = loadfile((arg[0]:match("^(.*)[/\\]") or ".") .. "/opcode_freq.lua")
+    if chunk then FREQ = chunk() end
+end
+local function weight(op) return (FREQ[op] or 0) + 1e-7 end
+local function wtree(ops, depth)
+    if #ops == 0 then return indent(DEFAULT, depth) end
+    local total, heavy = 0, ops[1]
+    for _, op in ipairs(ops) do
+        total = total + weight(op)
+        if weight(op) > weight(heavy) then heavy = op end
+    end
+    if #ops <= 2 or weight(heavy) >= 0.4 * total then
+        local rest = {}
+        for _, op in ipairs(ops) do if op ~= heavy then rest[#rest + 1] = op end end
+        return indent(string.format("if op == 0x%02X then", heavy), depth) .. "\n" .. indent(cases[heavy], depth + 1) .. "\n" ..
+            indent("else", depth) .. "\n" .. wtree(rest, depth + 1) .. "\n" .. indent("end", depth)
+    end
+    local acc, k = 0, 1
+    for i, op in ipairs(ops) do
+        acc = acc + weight(op)
+        if acc >= total / 2 then k = i; break end
+    end
+    if k >= #ops then k = #ops - 1 end
+    local left, right = {}, {}
+    for i, op in ipairs(ops) do
+        if i <= k then left[#left + 1] = op else right[#right + 1] = op end
+    end
+    return indent(string.format("if op < 0x%02X then", right[1]), depth) .. "\n" .. wtree(left, depth + 1) .. "\n" ..
+        indent("else", depth) .. "\n" .. wtree(right, depth + 1) .. "\n" .. indent("end", depth)
+end
+
 local function tree(lo, hi, depth)
     local defined = {}
     for op = lo, hi do if cases[op] then defined[#defined + 1] = op end end
@@ -250,60 +286,86 @@ local NONE = {}
 -- operand reads of I/O: tell the PPU how many CPU cycles of the batch have
 -- run, so mid-line reads ($2004, $2002) see the right dot
 local function LOADC(cpu, addr, c) cpu._batchCycles = c; cpu._ioCount = cpu._ioCount + 1; local v = cpu:load(addr); cpu._batchCycles = 0; return v end
-local function STORE(cpu, addr, v) cpu:write(addr, v) end
+-- I/O writes also report their cycle within the batch (APU capture timestamps)
+local function STORE(cpu, addr, v, c) cpu._batchCycles = c; cpu:write(addr, v); cpu._batchCycles = 0 end
 
-function CPU:run(budget, maxInstr, spEntry, stopA, stopB)
+]]
+
+local DEFINED = {}
+for op = 0, 255 do if cases[op] then DEFINED[#DEFINED + 1] = op end end
+local TREE = wtree(DEFINED, 2)
+
+-- full = CPU:run (legacy NMI handler: instruction limit, stop PCs, SP exit);
+-- lean = CPU:runLine (main loop: budget only)
+local function variant(full)
+    local o = {}
+    local function add(x) o[#o + 1] = x end
+    if full then
+        add("function CPU:run(budget, maxInstr, spEntry, stopA, stopB)")
+    else
+        add("function CPU:runLine(budget)")
+    end
+    add([[
     local cycles, instrs = 0, 0
     if self.nmiRaised or self.irqRequested then
         local nmi = self.nmiRaised
         cycles = self:emulate()
         if not nmi then instrs = 1 end
         if self._jmpSelfDetected then return cycles, instrs, "jmpself" end
-        if self.cyclesToHalt > 0 then return cycles, instrs, "io" end
-        if spEntry and self.REG_SP >= spEntry then return cycles, instrs, "sp" end
+        if self.cyclesToHalt > 0 then return cycles, instrs, "io" end]])
+    if full then add([[        if spEntry and self.REG_SP >= spEntry then return cycles, instrs, "sp" end]]) end
+    add([[
     end
+    local c0 = cycles
     local mem, pg = self.mem, self.prgPages
     local A, X, Y, PC, SP = self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP
     local C, Z, I, D = self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL
     local B, U, V, N = self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN
-    local fast = 0
     local reason = "budget"
     local io, jmpself = false, false
     if not self._ioCount then self._ioCount = 0 end
     local lw = -1
     local bT, bI, bO, bA, bX, bY, bS, bC, bZ, bN, bV, bF, bD = -1
     local jT, jI, jO, jA, jX, jY, jS, jC, jZ, jN, jV, jF, jD = -1
-    while cycles < budget do
+    while cycles < budget do]])
+    if full then
+        add([[
         if instrs >= maxInstr then reason = "count"; break end
-        if PC == stopA or PC == stopB then reason = "stoppc"; break end
+        if PC == stopA or PC == stopB then reason = "stoppc"; break end]])
+    end
+    add([[
         local po = PC % 8192
         local pt = pg[PC - po]
         local op = (pt and pt[po]) or LOAD(self, PC)
-        local cyc
-]]
-out[#out + 1] = tree(0, 255, 2)
-out[#out + 1] = [[
+        local cyc]])
+    add(TREE)
+    add([[
         cycles = cycles + cyc
-        fast = fast + cyc
         instrs = instrs + 1
-        if jmpself then
-            self._jmpSelfDetected = true
-            reason = "jmpself"
-            break
-        end
-        if io then
+        if jmpself or io then
+            if jmpself then
+                self._jmpSelfDetected = true
+                reason = "jmpself"
+                break
+            end
             io = false
             if self.cyclesToHalt > 0 or self.irqRequested or self.nmiRaised then reason = "io"; break end
-        end
-        if spEntry and SP >= spEntry then reason = "sp"; break end
+        end]])
+    if full then add([[        if spEntry and SP >= spEntry then reason = "sp"; break end]]) end
+    add([[
     end
     self.REG_ACC, self.REG_X, self.REG_Y, self.REG_PC, self.REG_SP = A, X, Y, PC, SP
     self.F_CARRY, self.F_ZERO, self.F_INTERRUPT, self.F_DECIMAL = C, Z, I, D
     self.F_BRK, self.F_NOTUSED, self.F_OVERFLOW, self.F_SIGN = B, U, V, N
-    self._cpuCycleBase = self._cpuCycleBase + fast
+    self._cpuCycleBase = self._cpuCycleBase + (cycles - c0)
     return cycles, instrs, reason
 end
-]]
+]])
+    return table.concat(o, "\n")
+end
+out[#out + 1] = variant(true)
+out[#out + 1] = "-- CPU:runLine(budget): CPU:run for the main loop, without the instruction\n-- limit, stop PCs and SP exit (fewer checks per instruction)."
+out[#out + 1] = variant(false)
 
 local path = ADDON .. "/Core/CPURun_Generated.lua"
 local f = assert(io.open(path, "wb"))
