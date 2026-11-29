@@ -216,6 +216,22 @@ function Mapper4:load(address)
     return self.rom.rom[bank * 0x2000 + offsetInSlot] or 0
 end
 
+-- PRG page tables for the CPU fast path (CPU:setPrgPage), same banking as load().
+function Mapper4:syncPrgPages(cpu)
+    local n = self._prg8KCount
+    local r6, r7 = band(self._R[7], 0x3F) % n, band(self._R[8], 0x3F) % n
+    local second = (n - 2) % n
+    if band(self._bankSelect, 0x40) ~= 0 then
+        cpu:setPrgPage(0x8000, second * 0x2000)
+        cpu:setPrgPage(0xC000, r6 * 0x2000)
+    else
+        cpu:setPrgPage(0x8000, r6 * 0x2000)
+        cpu:setPrgPage(0xC000, second * 0x2000)
+    end
+    cpu:setPrgPage(0xA000, r7 * 0x2000)
+    cpu:setPrgPage(0xE000, ((n - 1) % n) * 0x2000)
+end
+
 function Mapper4:regLoad(address)  return self:load(address) end
 function Mapper4:regWrite(address, value) self:write(address, value) end
 
@@ -272,6 +288,12 @@ local function chrBankFor(self, address)
 
     bank = bank % total1K
     return bank * 0x0400 + offsetIn1K
+end
+
+-- TileRenderer: absolute CHR tile index at the start of each 1KB PPU slot (8 slots).
+function Mapper4:getChrTileMap(map)
+    for slot = 0, 7 do map[slot] = chrBankFor(self, slot * 0x400) / 16 end
+    return map
 end
 
 function Mapper4:loadVRAM(address)

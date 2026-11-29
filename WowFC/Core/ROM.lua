@@ -124,8 +124,12 @@ function ROM:load(data)
     local isNes20 = band(rshift(header.control2, 2), 3) == 2
     if isNes20 then
         -- NES 2.0 扩展
-        local mapperHi = band(header.control2, 0x0F)
+        -- mapper bits 8-11 live in the low nibble of header byte 8; byte 7's
+        -- low nibble is the console type + NES 2.0 marker (reading it there
+        -- turned mapper 0 into 2048 for NES 2.0 dumps)
+        local mapperHi = band(header.ramCount or 0, 0x0F)
         self.mapperType = bor(self.mapperType, lshift(mapperHi, 8))
+        self.submapper = rshift(header.ramCount or 0, 4)
     end
     
     -- 计算偏移量（加上头偏移）
@@ -209,6 +213,7 @@ function ROM:createMapper()
         [2] = _G.Mapper2,
         [3] = _G.Mapper3,
         [4] = _G.Mapper4,
+        [71] = _G.Mapper71,
     }
     local cls = mapperClasses[self.mapperType]
     if cls then

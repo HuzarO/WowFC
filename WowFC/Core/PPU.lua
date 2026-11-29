@@ -97,6 +97,13 @@ function PPU:new(nes)
     -- 这样 OAMDMA 触发的"99% 帧"只重画 sprite,不触发整屏 BG 重绘。
     ppu._bgDirty = true
     ppu._spriteDirty = true
+    -- TileRenderer: set on any nametable/attribute/palette/CHR/mirroring change,
+    -- cleared by the renderer after it redrew the background
+    ppu._tileDirty = true
+    -- TileRenderer quad mode (CHR-RAM games): pattern-table tiles written since
+    -- the last frame ([tileIndex] = true), and "everything changed" (bank switch)
+    ppu._chrRamDirty = {}
+    ppu._chrAllDirty = true
 
     -- sprite 像素级双缓冲撤销列表
     -- _curSpritePixels:本帧 renderSpriteTile 写入到 buffer 的像素 index 集合(从 1 计数)。
@@ -253,6 +260,8 @@ function PPU:reset()
     -- 重置后强制重画首帧:BG / sprite 两路都标 dirty
     self._bgDirty = true
     self._spriteDirty = true
+    self._tileDirty = true
+    self._chrAllDirty = true
     -- 清空 sprite 双缓冲列表(reset 后画面全黑,首帧走 full 路径)
     self._curSpriteN = 0
     self._prevSpriteN = 0
@@ -306,6 +315,7 @@ function PPU:setMirroring(mirroring)
     end
     
     self.currentMirroring = mirroring
+    self._tileDirty = true
     
     -- 重置镜像表
     for i = 0, 0x7FFF do
@@ -419,7 +429,28 @@ function PPU:read(address)
         return status
 
     elseif address == 0x2004 then
-        -- OAMDATA
+        -- OAMDATA. While rendering, reads expose the PPU's internal OAM bus
+        -- (NESdev "PPU sprite evaluation"): $FF while secondary OAM is cleared
+        -- (dots 1-64) and during sprite fetches of empty slots (257-320), then
+        -- the first byte of secondary OAM (321-340). Micro Machines uses these
+        -- reads as a timing probe after its sprite-0 wait. The CPU batch
+        -- executor reports how far into the batch the read happens.
+        local sl = self.scanline
+        if (self.f_bgVisibility == 1 or self.f_spVisibility == 1) and (sl <= 239 or sl == 261) then
+            local dot = self.curX + (self.nes.cpu._batchCycles or 0) * 3
+            if dot <= 320 then
+                return 0xFF
+            end
+            -- first sprite in range of the next line, as secondary OAM byte 0
+            local nextLine = (sl == 261) and 0 or (sl + 1)
+            local h = self.f_spriteSize == 1 and 16 or 8
+            local oam = self.spriteMem
+            for i = 0, 63 do
+                local y = oam[i * 4] or 0xFF
+                if nextLine > y and nextLine <= y + h then return y end
+            end
+            return 0xFF
+        end
         return self.spriteMem[self.sramAddress] or 0
 
     elseif address == 0x2007 then
@@ -464,6 +495,12 @@ end
 -- 由 advanceDots 在 scanline 261 dot 1 时调用。
 -- ----------------------------------------------------------------
 function PPU:_loadVFromT()
+    -- The real PPU only copies t to v on the pre-render line while rendering
+    -- is enabled. Copying with rendering off reset the VRAM address in the
+    -- middle of multi-frame uploads: Mega Man 1 writes its 8 KB of CHR-RAM
+    -- over several frames with rendering disabled and lost the upper 4 KB
+    -- (black title screen).
+    if self.f_bgVisibility ~= 1 and self.f_spVisibility ~= 1 then return end
     self.vramAddress = self.vramTmpAddress
     self:_syncRegsFromV()
 end
@@ -541,6 +578,8 @@ function PPU:write(address, value)
                 value
             )
             self.vramAddress = self.vramTmpAddress
+            -- rendering continues from the new address (raster splits via $2006)
+            self._rv = self.vramAddress
             -- v 改了,同步到 reg*(让 renderBackground 立刻看到新地址)
             -- 是否引发渲染差异,留给 renderFrame 入口的 _renderState 快照比较
             self:_syncRegsFromV()
@@ -583,6 +622,8 @@ function PPU:writeVRAM(address, value)
             self.nes.mmap:writeVRAM(address, value)
             self._bgDirty = true
             self._spriteDirty = true
+            self._tileDirty = true
+            self._chrRamDirty[rshift(address, 4)] = true
             self._dirtyFromVRAM = true
             -- 受影响的 tile index = address / 16,失效两个 raw cache 里对应 entry
             local tileIdx = rshift(address, 4)
@@ -616,6 +657,7 @@ function PPU:writeVRAM(address, value)
     -- 不区分,与 BG palette($3F00-$3F0F)一同走 BG dirty(也会让 sprite 兜底重画 —— sprite 每帧都 dirty)。
     if self.vramMem[address] ~= value then
         self._bgDirty = true
+        self._tileDirty = true
         self._dirtyFromVRAM = true
         self.vramMem[address] = value
         -- BG palette 写入($3F00-$3F0F 镜像后)→ 清整个 BG output cache
@@ -626,6 +668,9 @@ function PPU:writeVRAM(address, value)
         -- 整局后内存增长可控(SMB1 一关 ~200 组合)。
         if address >= 0x3F00 and address < 0x3F10 then
             self._bgTileOutputCache = {}
+        end
+        if address >= 0x3F00 then
+            self._palVer = (self._palVer or 0) + 1   -- mid-frame palette changes (raster bands)
         end
     end
 end
@@ -641,6 +686,9 @@ function PPU:invalidateChrCache()
     self._bgTileOutputCache = {}
     self._bgDirty = true
     self._spriteDirty = true
+    self._tileDirty = true
+    self._chrAllDirty = true
+    self._chrVer = (self._chrVer or 0) + 1   -- mid-frame CHR bank switches (raster bands)
 end
 
 function PPU:dumpVRAM(startAddr, count)
@@ -654,8 +702,13 @@ end
 -- 开始新帧
 function PPU:startFrame()
     self.frameEnded = false
-    self.scanline = 0
-    self.curX = 0
+    -- The scanline is NOT reset here: a frame ends at line 241 (vblank start,
+    -- NMI), and the next one must run the 20 vblank lines 241-261 before
+    -- wrapping to 0 at 262 (endScanline). Resetting to 0 skipped vblank
+    -- entirely: games that poll $2002 and upload in vblank from the main loop
+    -- (Micro Machines, Codemasters) did their VRAM work during the visible
+    -- lines, the vblank flag was never cleared at line 261, and every frame
+    -- was ~2270 CPU cycles short. PPU:reset() starts the counter at 0.
     -- 逐扫描线模式:本帧首个可见行触发 _slBeginFrame 重新初始化
     self._slActive = false
 end
@@ -669,13 +722,23 @@ function PPU:advanceDots(dots)
         return
     end
     
-    for i = 0, dots - 1 do
-        self.curX = self.curX + 1
-        if self.curX >= 341 then
-            self.curX = 0
-            self:endScanline()
+    -- Jump from line end to line end instead of stepping dot by dot: the
+    -- SMB1 idle-loop fast-forward advances ~78k dots per frame, which cost
+    -- ~4 ms/frame in WoW's Lua when looped one dot at a time.
+    local x = self.curX
+    while dots > 0 do
+        local toEnd = 341 - x
+        if dots < toEnd then
+            x = x + dots
+            break
         end
+        dots = dots - toEnd
+        x = 0
+        self.curX = 0
+        self:endScanline()
+        x = self.curX
     end
+    self.curX = x
 end
 
 function PPU:endScanline()
@@ -696,6 +759,8 @@ function PPU:endScanline()
             self:_slIncVertical()
             self:_slCopyHorizontal()
         end
+    else
+        self:_trackLine(self.scanline)
     end
 
     self.scanline = self.scanline + 1
@@ -735,11 +800,151 @@ function PPU:endScanline()
     end
 end
 
+-- ----------------------------------------------------------------
+-- Snapshot-mode raster tracking (everything except the per-scanline pixel
+-- mode). Called at the end of every scanline `sl`:
+--   * keeps a shadow of the rendering address register ("rv"), updated like
+--     the real PPU: t -> rv on the pre-render line, coarse-Y increment and
+--     horizontal copy from t after each visible line, rv = v on a $2006
+--     write. From it, the scroll position each visible line is drawn with is
+--     recorded (_lineX/_lineY/_lineNT/_linePT/_lineBG), so the tile renderer
+--     can draw mid-frame scroll splits as separate bands;
+--   * sets sprite 0 hit at the end of sprite 0's first opaque line, so games
+--     that poll $2002 bit 6 to time a split (Micro Machines and many others)
+--     get it during the frame. SMB1 keeps its own NMI-address hack.
+-- ----------------------------------------------------------------
+local function incVertical(v)
+    if band(v, 0x7000) ~= 0x7000 then
+        return v + 0x1000
+    end
+    v = band(v, 0x0FFF)
+    local y = band(rshift(v, 5), 0x1F)
+    if y == 29 then
+        y = 0
+        v = bxor(v, 0x0800)
+    elseif y == 31 then
+        y = 0
+    else
+        y = y + 1
+    end
+    return bor(band(v, 0x7C1F), lshift(y, 5))
+end
+
+function PPU:_recordLine(line)
+    local rv = self._rv or 0
+    self._lineX[line] = band(rv, 0x1F) * 8 + self.regFH
+    self._lineY[line] = band(rshift(rv, 5), 0x1F) * 8 + band(rshift(rv, 12), 7)
+    self._lineNT[line] = band(rshift(rv, 10), 3)
+    self._linePT[line] = self.f_bgPatternTable
+    self._lineBG[line] = self.f_bgVisibility
+    self._lineSP[line] = self.f_spVisibility
+    -- palette in effect for this line: a snapshot is taken whenever it changed
+    local ver = self._palVer or 0
+    if line == 0 or self._palSnapVer ~= ver then
+        if line == 0 then self._palSnaps = {} end
+        local snap, mirror, vram = {}, self.vramMirrorTable, self.vramMem
+        for i = 0, 31 do
+            local a = 0x3F00 + i
+            snap[i] = vram[mirror[a] or a] or 0
+        end
+        self._palSnaps[ver] = snap
+        self._palSnapVer = ver
+    end
+    self._linePal[line] = ver
+    -- CHR bank map in effect for this line (MMC3 & co. switch banks mid-frame
+    -- for status bars): snapshot whenever it changed
+    local cv = self._chrVer or 0
+    local mmap = self.nes.mmap
+    if mmap and mmap.getChrTileMap and (line == 0 or self._chrSnapVer ~= cv) then
+        if line == 0 then self._chrSnaps = {} end
+        self._chrSnaps[cv] = mmap:getChrTileMap({})
+        self._chrSnapVer = cv
+    end
+    self._lineChr[line] = cv
+end
+
+-- first screen line on which sprite 0 has an opaque pixel (-1 = none)
+function PPU:_prepareSpr0()
+    self._spr0Line = -1
+    local oam = self.spriteMem
+    local y = oam[0] or 0xFF
+    if y >= 0xEF or (oam[3] or 0) == 255 then return end
+    local tile, attr = oam[1] or 0, oam[2] or 0
+    local tall = self.f_spriteSize == 1
+    local h = tall and 16 or 8
+    local vflip = band(attr, 0x80) ~= 0
+    for r = 0, h - 1 do
+        local row = vflip and (h - 1 - r) or r
+        local addr
+        if tall then
+            addr = band(tile, 1) * 0x1000 + (band(tile, 0xFE) + (row >= 8 and 1 or 0)) * 16 + row % 8
+        else
+            addr = self.f_spPatternTable * 0x1000 + tile * 16 + row
+        end
+        if bor(self:readVRAM(addr), self:readVRAM(addr + 8)) ~= 0 then
+            self._spr0Line = y + 1 + r
+            return
+        end
+    end
+end
+
+function PPU:_trackLine(sl)
+    if not self._lineX then
+        self._lineX, self._lineY, self._lineNT, self._linePT, self._lineBG = {}, {}, {}, {}, {}
+        self._linePal, self._palSnaps, self._lineSP = {}, {}, {}
+        self._lineChr, self._chrSnaps = {}, {}
+        self._lineFrame = 0
+    end
+    local on = self.f_bgVisibility == 1 or self.f_spVisibility == 1
+    if sl == 261 then
+        if on then self._rv = self.vramTmpAddress end
+        self._lineFrame = self._lineFrame + 1
+        self:_recordLine(0)
+        self:_prepareSpr0()
+    elseif sl >= 0 and sl <= 239 then
+        if sl == self._spr0Line and not self.hitSpr0 and self.f_bgVisibility == 1
+            and self.f_spVisibility == 1 and not self.nes._smb1HackEnabled then
+            self:setStatusFlag(self.STATUS_SPRITE0HIT, true)
+            self.hitSpr0 = true
+        end
+        if sl <= 238 then
+            if on then
+                local rv = incVertical(self._rv or 0)
+                self._rv = bor(band(rv, 0x7BE0), band(self.vramTmpAddress, 0x041F))
+            end
+            self:_recordLine(sl + 1)
+        end
+    end
+end
+
 function PPU:renderFrame()
     -- 逐扫描线模式(非 SMB1):BG/sprite 已在可见期由 endScanline 逐行画进 buffer。
     -- 这里只做帧末元数据收尾,不再整帧重画。
     if self._perScanline then
         return self:_slFinishFrame()
+    end
+
+    -- Tile mode (TileRenderer draws straight from nametables/OAM): skip all
+    -- per-pixel work, but keep the side effects the pixel path has on the
+    -- emulation: t->v at frame start and the two SMB1 fallbacks below.
+    if self._tileMode then
+        self:_loadVFromT()
+        local fc = self.nes.frameCount or 0
+        if self.nes._smb1HackEnabled then
+            if fc >= 5 and self.f_bgVisibility == 0 then
+                self.f_bgVisibility = 1
+                self.f_spVisibility = 1
+            end
+            if fc == 4 and self:readVRAM(0x3F01) == 0 then
+                local defaultPal = {0x0F, 0x30, 0x21, 0x12, 0x0F, 0x2A, 0x36, 0x17, 0x0F, 0x30, 0x27, 0x17, 0x0F, 0x30, 0x16, 0x12}
+                for i = 0, 15 do
+                    self.vramMem[0x3F00 + i] = toU8(defaultPal[i + 1])
+                end
+                self._tileDirty = true
+            end
+        end
+        self._frameMode = "skip"
+        return
     end
 
     -- ----------------------------------------------------------------

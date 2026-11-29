@@ -77,6 +77,8 @@ function PaletteRenderer:Create(parent, options)
     local scale = options.scale or 2
     local screenW = SCREEN_WIDTH * scale
     local screenH = SCREEN_HEIGHT * scale
+    -- Offscreen compositing is opt-in on some clients (see WowFC_UseFrameBuffer).
+    local useFB = _G.WowFC_UseFrameBuffer and _G.WowFC_UseFrameBuffer() or false
     local texPath = PaletteData.texPath
 
     local renderer = {
@@ -94,10 +96,10 @@ function PaletteRenderer:Create(parent, options)
     renderer.frame = CreateFrame("Frame", nil, parent)
     renderer.frame:SetSize(screenW, screenH)
     renderer.frame:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    if renderer.frame.SetFlattensRenderLayers then
+    if useFB and renderer.frame.SetFlattensRenderLayers then
         renderer.frame:SetFlattensRenderLayers(true)
     end
-    if renderer.frame.SetIsFrameBuffer then
+    if useFB and renderer.frame.SetIsFrameBuffer then
         renderer.frame:SetIsFrameBuffer(true)
     end
     renderer.frame:Show()
@@ -115,10 +117,10 @@ function PaletteRenderer:Create(parent, options)
         local row = CreateFrame("Frame", nil, renderer.frame)
         row:SetSize(screenW, pixelH)
         row:SetPoint("TOPLEFT", renderer.frame, "TOPLEFT", 0, -y * pixelH)
-        if row.SetFlattensRenderLayers then
+        if useFB and row.SetFlattensRenderLayers then
             row:SetFlattensRenderLayers(true)
         end
-        if row.SetIsFrameBuffer then
+        if useFB and row.SetIsFrameBuffer then
             row:SetIsFrameBuffer(true)
         end
         renderer.rows[y] = row

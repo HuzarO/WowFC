@@ -16,7 +16,7 @@ local rshift = bit.rshift
 -- 都做 method dispatch(metatable lookup + self 绑定)。
 -- 内联快速路径:
 --   1) 0x0000-0x1FFF 直接命中 cpu.mem(RAM 镜像)
---   2) 0x8000-0xFFFF 若有 cpu.prgDirect(Mapper0 预铺的 PRG 直读视图)直接索引,
+--   2) 0x8000-0xFFFF 命中 cpu.prgPages(当前映射的 8KB PRG bank 表,见 CPU:setPrgPage)直接索引,
 --      跳过 nes:memoryMapperLoad + mmap:load 两层 method dispatch + 长 if 链。
 --      取指与 ROM 内操作数读几乎全落在这一区,是每帧最高频的访存来源。
 --   其它(PPU/APU/PRG-RAM 等)走 mapper 慢路径。
@@ -26,8 +26,9 @@ local function cpuLoad(cpu, addr)
     if addr < 0x2000 then
         return cpu.mem[band(addr, 0x7FF)]
     elseif addr >= 0x8000 then
-        local pd = cpu.prgDirect
-        if pd then return pd[addr] end
+        local o = addr % 8192
+        local pt = cpu.prgPages[addr - o]
+        if pt then return pt[o] end
         return cpu.nes:memoryMapperLoad(addr)
     else
         return cpu.nes:memoryMapperLoad(addr)
@@ -167,6 +168,11 @@ function CPU:new(nes)
     cpu._cycleCount = 0
     cpu._opcodeTable = CPU._opcodeTable
     
+    -- PRG page tables (see CPU:setPrgPage)
+    cpu.prgPages = {}
+    cpu._prgPageOff = {}
+    cpu._prgBankCache = {}
+
     -- 内存 (64KB)
     cpu.mem = {}
     for i = 0, 0xFFFF do
@@ -174,6 +180,36 @@ function CPU:new(nes)
     end
     
     return cpu
+end
+
+-- PRG page tables: the fast path for reading PRG-ROM ($8000-$FFFF).
+-- cpu.prgPages[window] (window = 0x8000/0xA000/0xC000/0xE000) is the 8 KB
+-- bank mapped there, as a table indexed 0..8191. Mappers call setPrgPage on
+-- every bank switch (Mapper:syncPrgPages), so instruction fetches and ROM
+-- operand reads index a table instead of going through
+-- nes:memoryMapperLoad -> mmap:load. Bank tables are built once per bank.
+-- The prgPages table itself is never replaced (CPU:run keeps it in a local).
+function CPU:setPrgSource(prg)
+    local pages = self.prgPages
+    pages[0x8000], pages[0xA000], pages[0xC000], pages[0xE000] = nil, nil, nil, nil
+    self._prgPageOff = {}
+    self._prgBankCache = {}
+    self._prgSrc = prg
+end
+
+function CPU:setPrgPage(window, offset)
+    if self._prgPageOff[window] == offset then return end
+    self._prgPageOff[window] = offset
+    local cache = self._prgBankCache
+    local t = cache[offset]
+    if not t then
+        local prg = self._prgSrc
+        if not prg then return end
+        t = {}
+        for i = 0, 8191 do t[i] = prg[offset + i] or 0 end
+        cache[offset] = t
+    end
+    self.prgPages[window] = t
 end
 
 -- 重置 CPU

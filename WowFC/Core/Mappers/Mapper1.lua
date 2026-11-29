@@ -212,12 +212,56 @@ function Mapper1:load(address)
     end
 end
 
+-- PRG page tables for the CPU fast path (CPU:setPrgPage), same banking as load().
+function Mapper1:syncPrgPages(cpu)
+    local prgMode = band(rshift(self._control, 2), 0x03)
+    local n = self._prgBankCount
+    local lo, hi
+    if prgMode == 0 or prgMode == 1 then
+        lo = (band(self._prgBank, 0x0E) % n) * 0x4000
+        hi = lo + 0x4000
+    elseif prgMode == 2 then
+        lo = 0
+        hi = (band(self._prgBank, 0x0F) % n) * 0x4000
+    else
+        lo = (band(self._prgBank, 0x0F) % n) * 0x4000
+        hi = self._prgLastBankOffset
+    end
+    cpu:setPrgPage(0x8000, lo)
+    cpu:setPrgPage(0xA000, lo + 0x2000)
+    cpu:setPrgPage(0xC000, hi)
+    cpu:setPrgPage(0xE000, hi + 0x2000)
+end
+
 function Mapper1:regLoad(address)  return self:load(address) end
 function Mapper1:regWrite(address, value) self:write(address, value) end
 
 ----------------------------------------------------------------
 -- PPU 端:CHR 读写($0000-$1FFF)与 nametable / palette($2000+)
 ----------------------------------------------------------------
+-- TileRenderer: absolute CHR tile index at the start of each 1KB PPU slot (8 slots).
+-- Mirrors the bank selection in loadVRAM below (4KB = 256 tiles).
+function Mapper1:getChrTileMap(map)
+    local lo, hi
+    if self._isChrRam then
+        lo, hi = 0, 1
+    else
+        local count = self._chrBankCount4K
+        if band(rshift(self._control, 4), 0x01) == 0 then
+            lo = band(self._chrBank0, 0x1E) % count
+            hi = lo + 1
+        else
+            lo = band(self._chrBank0, 0x1F) % count
+            hi = band(self._chrBank1, 0x1F) % count
+        end
+    end
+    for slot = 0, 3 do
+        map[slot] = lo * 256 + slot * 64
+        map[slot + 4] = hi * 256 + slot * 64
+    end
+    return map
+end
+
 function Mapper1:loadVRAM(address)
     address = band(address, 0x3FFF)
 
