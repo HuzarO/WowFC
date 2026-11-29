@@ -90,6 +90,8 @@ end
 
 APU.SoundBackend = SoundBackend
 
+APU.SoundBackend = SoundBackend
+
 local function toneMap()
     local m = _G.WowFC_APU_TONEMAP
     return type(m) == "table" and m or nil
@@ -313,7 +315,9 @@ function APU:_dmcStart()
     d.handle = nil
     local seconds = d.len * 8 * DMC_RATE[d.rate] / APU.CPU_CLOCK
     d.endFrame = self.frameCounter + math.max(1, floor(seconds * 60 + 0.5))
-    if entry then
+    if self._dmcMuted then
+        d.handle = false     -- the pre-rendered music file plays this sample
+    elseif entry then
         if self.available then d.handle = SoundBackend.play(entry.path, "Master") end
         if not d.handle then d.handle = false end   -- still "active" for $4015 reads
     else
@@ -496,6 +500,36 @@ function APU:_pulseState(p, duties)
     return path, vol
 end
 
+-- ============================================================================
+-- channel fingerprints (pre-rendered music, Core/Music.lua)
+-- One number per channel per frame from the state that decides what the
+-- channel sounds like: pitch, duty, volume and whether a note started. The
+-- offline tool (tools/gen_music.lua) records the same numbers while it
+-- renders a song, so the tracker can tell, frame by frame and channel by
+-- channel, whether the game is playing that song.
+-- ============================================================================
+local HMOD = 2147483629
+local NO_COVER = {}
+
+local function pulseHash(p)
+    if p.length == 0 or sweepMuted(p) then return 0 end
+    local vol = p.constVol and p.volume or p.envDecay
+    return 1 + p.timer + 2048 * (p.duty + 4 * (vol + 16 * (p.noteOn and 1 or 0)))
+end
+
+function APU:_channelHashes(h)
+    h[1] = pulseHash(self.pulse1)
+    h[2] = pulseHash(self.pulse2)
+    local t = self.triangle
+    h[3] = (t.length > 0 and t.linearCounter > 0) and (1 + t.timer + 2048 * (t.noteOn and 1 or 0)) or 0
+    local n = self.noise
+    local nv = n.constVol and n.volume or n.envDecay
+    h[4] = (n.length > 0 and nv > 0) and (1 + n.period + 16 * (n.mode + 2 * (nv + 16 * (n.noteOn and 1 or 0)))) or 0
+    local d = self.dmc
+    h[5] = d.pending and (1 + ((d.addr * 4096 + d.len) * 16 + d.rate) % HMOD) or 0
+    return h
+end
+
 function APU:tick()
     if not self.enabled then return end
     self.frameCounter = self.frameCounter + 1
@@ -508,18 +542,31 @@ function APU:tick()
     self:_quarterFrame()
     self:_halfFrame()
 
+    -- fingerprints, then the music tracker decides which channels its
+    -- pre-rendered file covers this frame (those are not synthesized)
+    local h = self:_channelHashes(self.chHash or {})
+    self.chHash = h
+    local cover = NO_COVER
+    if self.music then cover = self.music:update(h) or NO_COVER end
+    self._cover = cover
+    self._dmcMuted = cover[5]
+
     self:_dmcTick()
 
-    if not self.available then return end
+    if not self.available then
+        self.pulse1.noteOn, self.pulse2.noteOn, self.triangle.noteOn, self.noise.noteOn = false, false, false, false
+        return
+    end
     local map = toneMap()
     if not self._maxAgeFrames then
         self._maxAgeFrames = math.max(6, floor((map.sampleSeconds or 0.6) * 60) - 3)
     end
 
     local cvar = self.volumeMode == "cvar"
-    for _, name in ipairs({ "pulse1", "pulse2" }) do
+    for i, name in ipairs({ "pulse1", "pulse2" }) do
         local p = self[name]
         local path, vol = self:_pulseState(p)
+        if cover[i] then path, vol = nil, 0 end
         local fade = (not p.constVol and not p.halt) and envelopeFadeMs(p) or nil
         if not cvar and vol > 0 then vol = 15 end   -- fixed mode: on/off only
         self:_driveVoice(self.voices[name], path, vol, p.noteOn, fade)
@@ -532,6 +579,7 @@ function APU:tick()
         local freq = APU.CPU_CLOCK / (32 * (t.timer + 1))
         tpath = map.triangle[freqToMidi(freq, map.triangleRange)]
     end
+    if cover[3] then tpath = nil end
     self:_driveVoice(self.voices.triangle, tpath, nil, t.noteOn)
     t.noteOn = false
 
@@ -541,6 +589,7 @@ function APU:tick()
         nvol = n.constVol and n.volume or n.envDecay
         npath = map.noise[n.mode] and map.noise[n.mode][n.period]
     end
+    if cover[4] then npath = nil end
     local nfade = (not n.constVol and not n.halt) and envelopeFadeMs(n) or nil
     if nvol > 0 then nvol = 15 end   -- Master channel: on/off + decay fade
     self:_driveVoice(self.voices.noise, npath, nvol, n.noteOn, nfade)
@@ -548,6 +597,7 @@ function APU:tick()
 end
 
 function APU:stopAll()
+    if self.music then self.music:stop() end
     if not self.voices then return end
     for _, voice in pairs(self.voices) do
         if voice.handle then SoundBackend.stop(voice.handle, STOP_FADE_MS) end

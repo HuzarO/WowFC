@@ -27,6 +27,7 @@ Core\CPU.lua
 Core\CPURun_Generated.lua
 Core\PPU.lua
 Core\APU.lua
+Core\Music.lua
 Core\ROM.lua
 Core\Controller.lua
 Core\FC.lua

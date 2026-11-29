@@ -1,0 +1,202 @@
+-- Music.lua
+-- Pre-rendered, lossless music for WowFC.
+--
+-- WoW addons can only play sound files, so the live APU is approximated with
+-- pre-rendered tones (Core/APU.lua). Music can be exact: tools/gen_music.lua
+-- makes the game play each of its songs offline, renders them with the
+-- cycle-exact APU model (tools/apu_render.lua) to WAV, and records the
+-- per-channel fingerprints (APU:_channelHashes) of every frame. This tracker
+-- watches the live fingerprints:
+--   * idle: when the last K frames match the opening (or the loop point) of
+--     a recorded song, the matching WAV starts - its audio begins exactly
+--     where those K frames end;
+--   * tracking: every frame each channel is compared with the recording.
+--     Channels that match are "covered" (the WAV plays them, the APU does
+--     not synthesize them); channels that differ (a sound effect took over)
+--     are synthesized as before. At the loop point the loop file starts.
+--     When no channel has matched for a few frames (pause, song change,
+--     reset) the file is stopped and everything is synthesized again.
+--
+-- Data (WowFC_ROM_<Title>\MusicData.lua):
+--   WowFC_MUSIC[romFileName] = { tracks = { {
+--       name, h = { flat fingerprints, 5 per frame },
+--       file = path, seconds, startFrame = a,  -- file audio begins after frame a,
+--                                              -- ends at the loop start
+--       loopFile = path, loopSeconds, loopFrom = j, loopTo = i,  -- frames j..i-1 repeat
+--   }, ... } }
+
+local K = 4              -- frames in a detection window
+local MISS_LIMIT = 18    -- miss points before giving up: a frame where the game is
+                         -- silent but the song is not counts 3 (pause: ~6 frames),
+                         -- other mismatches 1 (an effect over the melody: ~18)
+local NCH = 5
+local HMOD = 2147483629
+local FADE_MS = 30
+
+_G.WowFC_Music = {}
+local Music = _G.WowFC_Music
+Music.__index = Music
+Music.K = K
+
+local function combine(x, v) return (x * 1000003 + v) % HMOD end
+
+-- window key of frames (last - K + 1)..last of a flat fingerprint array,
+-- leaving out channel `skip` (0 = none); nil when the window is mostly silent
+local function windowKey(h, last, skip)
+    local x, nonzero = 7, 0
+    for f = last - K + 1, last do
+        local base = (f - 1) * NCH
+        for c = 1, NCH do
+            if c ~= skip then
+                local v = h[base + c]
+                if v ~= 0 then nonzero = nonzero + 1 end
+                x = combine(x, v)
+            end
+        end
+    end
+    if nonzero < 2 then return nil end
+    return x
+end
+Music.windowKey = windowKey
+
+function Music.new(data, backend)
+    local self = setmetatable({}, Music)
+    self.backend = backend
+    self.tracks = data.tracks or {}
+    -- sig[skip][key] = anchor
+    self.sig = {}
+    for skip = 0, NCH do self.sig[skip] = {} end
+    for ti, tr in ipairs(self.tracks) do
+        local anchors = { { frame = tr.startFrame, file = tr.file } }
+        if tr.loopFile and tr.loopFrom and tr.loopFrom - 1 >= K then
+            anchors[2] = { frame = tr.loopFrom - 1, file = tr.loopFile }
+        end
+        for _, a in ipairs(anchors) do
+            a.track = ti
+            for skip = 0, NCH do
+                local key = windowKey(tr.h, a.frame, skip)
+                if key and not self.sig[skip][key] then self.sig[skip][key] = a end
+            end
+        end
+    end
+    self.ring = {}           -- last K live frames, flat
+    for i = 1, K * NCH do self.ring[i] = 0 end
+    self.cover = {}
+    return self
+end
+
+-- Audio follows real time, not emulated frames: the next file (the loop)
+-- starts when the current one ends by the clock, so loop seams stay tight
+-- even when the game runs slightly slower or faster than 60.1 fps. The
+-- frames only decide whether the game is still playing the song.
+local function now()
+    return (_G.GetTime and _G.GetTime()) or os.clock()
+end
+
+function Music:_play(file, seconds, nextFile, nextSeconds)
+    if self.handle then self.backend.stop(self.handle, FADE_MS) end
+    self.handle = self.backend.play(file, "Master")
+    self.due = now() + (seconds or 0)
+    self.nextFile, self.nextSeconds = nextFile, nextSeconds
+end
+
+-- start the queued loop file when the playing one has run out
+function Music:_schedule()
+    if self.handle and self.nextFile and now() >= self.due - 0.008 then
+        self.handle = self.backend.play(self.nextFile, "Master")
+        self.due = self.due + self.nextSeconds
+    end
+end
+
+function Music:stop()
+    if self.handle then self.backend.stop(self.handle, FADE_MS) end
+    self.handle = nil
+    self.nextFile = nil
+    self.track = nil
+    for c = 1, NCH do self.cover[c] = false end
+end
+
+-- live: this frame's fingerprints (5 numbers). Returns the cover flags.
+function Music:update(live)
+    local ring = self.ring
+    for i = 1, (K - 1) * NCH do ring[i] = ring[i + NCH] end
+    local base = (K - 1) * NCH
+    for c = 1, NCH do ring[base + c] = live[c] end
+
+    local cover = self.cover
+    local tr = self.track
+    if tr then
+        local f = self.frame + 1
+        self.frame = f
+        local h = tr.h
+        local fb = (f - 1) * NCH
+        local any = false
+        for c = 1, NCH do
+            local m = h[fb + c] == live[c]
+            cover[c] = m
+            if m and live[c] ~= 0 then any = true end
+        end
+        -- a frame where the song itself is silent matches without evidence
+        local silent = true
+        for c = 1, NCH do if h[fb + c] ~= 0 then silent = false; break end end
+        if any or silent then
+            self.miss = 0
+        else
+            local liveSilent = true
+            for c = 1, NCH do if live[c] ~= 0 then liveSilent = false; break end end
+            self.miss = self.miss + (liveSilent and 3 or 1)
+        end
+        if self.miss >= MISS_LIMIT then
+            self:stop()
+            return cover
+        end
+        self:_schedule()
+        -- frames: at the end of the recording the loop repeats
+        local last = (tr.loopTo or (#h / NCH + 1)) - 1
+        if f >= last then
+            if tr.loopFile then
+                self.frame = tr.loopFrom - 1
+            else
+                -- the song (a jingle) is over; its file ends by itself
+                self.handle = nil
+                self.track = nil
+                for c = 1, NCH do cover[c] = false end
+            end
+        end
+        return cover
+    end
+
+    -- idle: look for the opening or the loop point of a song
+    for skip = 0, NCH do
+        local key = windowKey(ring, K, skip)
+        local a = key and self.sig[skip][key]
+        if a then
+            local tr = self.tracks[a.track]
+            self.track = tr
+            self.frame = a.frame
+            self.miss = 0
+            if a.file == tr.loopFile then
+                self:_play(tr.loopFile, tr.loopSeconds, tr.loopFile, tr.loopSeconds)
+            else
+                self:_play(tr.file, tr.seconds, tr.loopFile, tr.loopSeconds)
+            end
+            break
+        end
+    end
+    for c = 1, NCH do cover[c] = false end
+    return cover
+end
+
+-- Attach the music of a ROM (if its MusicData was loaded) to an APU.
+function Music.attach(apu, romName)
+    if apu.music then apu.music:stop() end
+    apu.music = nil
+    local all = _G.WowFC_MUSIC
+    local data = all and all[romName]
+    if data and data.tracks and #data.tracks > 0 and _G.APU and _G.APU.SoundBackend then
+        apu.music = Music.new(data, _G.APU.SoundBackend)
+    end
+    return apu.music
+end
+
+return Music

@@ -277,6 +277,24 @@ function addon:OnInitialize()
             end
             print("|cff00ff00WowFC|r: gfx = " .. (WowFCDB.gfxDisabled and "off" or "on") ..
                 " (on: WoW render scale 50% while a game runs, restored afterwards). Usage: /fc gfx <on|off>")
+        elseif msg:match("^music") then
+            -- /fc music on|off: pre-rendered lossless music (tools/gen_music.lua)
+            local mode = msg:match("^music%s+(%a+)$")
+            WowFCDB = WowFCDB or {}
+            if mode == "off" then
+                WowFCDB.musicDisabled = true
+                if nes and nes.apu and nes.apu.music then nes.apu.music:stop(); nes.apu.music = nil end
+            elseif mode == "on" then
+                WowFCDB.musicDisabled = nil
+                if nes and nes.apu and self._currentROM and _G.WowFC_Music then
+                    _G.WowFC_Music.attach(nes.apu, self._currentROM)
+                end
+            end
+            local m = nes and nes.apu and nes.apu.music
+            print("|cff00ff00WowFC|r: music = " .. (WowFCDB.musicDisabled and "off" or "on") ..
+                (m and string.format(" (%d pre-rendered songs for this game%s)", #m.tracks,
+                    m.track and (", playing: " .. tostring(m.track.name)) or "") or " (no pre-rendered music for this game)") ..
+                ". Usage: /fc music <on|off>")
         elseif msg == "latency" then
             -- /fc latency: WoW settings that add input lag
             local function cv(n) local ok, v = pcall(GetCVar, n); return ok and v or "?" end
@@ -885,6 +903,14 @@ function addon:LoadROMFromFile(filename)
     local rendererOk, rendererErr = true, nil
     if success and err then
         rendererOk, rendererErr = self:SelectRenderer(filename)
+        -- pre-rendered lossless music (MusicData.lua in the ROM's addon), if any
+        self._currentROM = filename
+        if _G.WowFC_Music and not (WowFCDB and WowFCDB.musicDisabled) then
+            _G.WowFC_Music.attach(nes.apu, filename)
+        elseif nes.apu.music then
+            nes.apu.music:stop()
+            nes.apu.music = nil
+        end
     end
 
     if success and err and not rendererOk then
@@ -1428,6 +1454,7 @@ function addon:ShowHelp()
     print(L["HELP_CMD_DEBUG"] or "  |cffffff00/fc debug|r      Runtime status")
     print("  |cffffff00/fc accuracy <fast|compat>|r  Emulation timing (compat = old, slower)")
     print("  |cffffff00/fc latency|r  WoW settings that add input lag")
+    print("  |cffffff00/fc music <on|off>|r  Pre-rendered lossless music (where generated)")
 end
 
 -- 事件注册

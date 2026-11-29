@@ -109,8 +109,16 @@ def generate_rom_data_file(roms_dir, output_file):
     # ROMData_Generated.lua only holds the index: [filename] = addon folder.
     # <AddOns>\WowFC\Utils\ROMData_Generated.lua -> <AddOns>
     addons_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(output_file))))
+    # pre-rendered music (tools/gen_music.lua) survives a reconversion
+    import tempfile
+    music_stash = tempfile.mkdtemp(prefix="wowfc_music_")
     for old in os.listdir(addons_root):
         if old.startswith("WowFC_ROM_") and os.path.isdir(os.path.join(addons_root, old)):
+            for keep in ("Music", "MusicData.lua"):
+                src = os.path.join(addons_root, old, keep)
+                if os.path.exists(src):
+                    os.makedirs(os.path.join(music_stash, old), exist_ok=True)
+                    shutil.move(src, os.path.join(music_stash, old, keep))
             shutil.rmtree(os.path.join(addons_root, old))
 
     header = """-- ROMData_Generated.lua
@@ -145,6 +153,12 @@ _G.WowFC_ROM_INDEX = {
             f.write("## Dependencies: WowFC\n")
             f.write("## Group: WowFC\n")
             f.write("\nROMData.lua\n")
+            stashed = os.path.join(music_stash, addon)
+            if os.path.isdir(stashed):
+                for keep in os.listdir(stashed):
+                    shutil.move(os.path.join(stashed, keep), os.path.join(folder, keep))
+                if os.path.exists(os.path.join(folder, "MusicData.lua")):
+                    f.write("MusicData.lua\n")
         with open(os.path.join(folder, "ROMData.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write("_G.WowFC_ROM_DATA = _G.WowFC_ROM_DATA or {}\n")
             f.write(lua_code)
