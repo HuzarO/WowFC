@@ -112,6 +112,50 @@ end
 
 local frameHashes, findLoop
 
+-- record with the whole game running (no input after the start frame): for
+-- games whose music is spread over several routines that no engine-only
+-- playback can reproduce
+local function recordFull(romData, cfg, song)
+    local nes = FC:new({})
+    assert(nes:loadROM(romData))
+    nes.ppu._tileMode = true
+    nes.cpu.noIdle = true
+    nes._smb1HackEnabled = false
+    nes:start()
+    local names = { "A", "B", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT" }
+    local script = cfg.loops.script
+    for f = 1, song.fullFrom do
+        local k = script(f) or {}
+        for _, n in ipairs(names) do nes:setButtonState(1, Controller["BUTTON_" .. n], k[n] and true or false) end
+        nes:frame()
+    end
+    for _, n in ipairs(names) do nes:setButtonState(1, Controller["BUTTON_" .. n], false) end
+    local apu, cpu = nes.apu, nes.cpu
+    apu.capture = {}
+    local h, cyc = {}, {}
+    local cycle0 = cpu._cpuCycleBase
+    apu.tick = (function(origTick)
+        return function(self)
+            origTick(self)
+            local ch = self.chHash
+            for c = 1, NCH do h[#h + 1] = ch[c] end
+            cyc[#cyc + 1] = cpu._cpuCycleBase
+        end
+    end)(apu.tick)
+    local maxFrames = math.floor((cfg.loops.fullSeconds or 120) * 60)
+    for f = 1, maxFrames do
+        nes:frame()
+        if f % 600 == 0 then
+            local fh = frameHashes(h)
+            local st
+            for g = 1, #fh do if fh[g] ~= 0 then st = g; break end end
+            if not st and f >= 1200 then break end
+            if st and findLoop(fh, st) then break end
+        end
+    end
+    return apu.capture, h, cyc, cycle0, 1
+end
+
 -- record one song of an NSF rip (tools/nsf.lua)
 local function recordNSFFile(romData, cfg, song)
     local p = cfg._nsfPlayer
@@ -420,7 +464,12 @@ for romName, cfg in pairs(CONFIG) do
             print(string.format("  NSF %s: %d tracks, init $%04X, play $%04X%s", cfg.nsfPath:match("[^/]+$"), nsf.songs,
                 nsf.init, nsf.play, nsf.banks and ", banked" or ""))
         end
-        if cfg.loops then
+        if cfg.loops and cfg.loops.full then
+            -- whole-game recordings from every `every` frames of the script
+            for k = cfg.loops.every or 300, cfg.loops.frames, cfg.loops.every or 300 do
+                cfg.songs[#cfg.songs + 1] = { fullFrom = k, loopOnly = true, name = string.format("Game %05d", k) }
+            end
+        elseif cfg.loops then
             local t0 = os.clock()
             local info = assert(SE.analyze(romData, { frames = cfg.loops.frames, script = cfg.loops.script }))
             for k = 1, #info.snaps do
@@ -430,7 +479,8 @@ for romName, cfg in pairs(CONFIG) do
         end
         for si, song in ipairs(cfg.songs) do
             local t0 = os.clock()
-            local recorder = song.nsfTrack and recordNSFFile or (cfg.mode == "nsf" and recordNSF or record)
+            local recorder = song.nsfTrack and recordNSFFile or song.fullFrom and recordFull
+                or (cfg.mode == "nsf" and recordNSF or record)
             local events, h, cyc, cycle0, consumed = recorder(romData, cfg, song)
             local fh = frameHashes(h)
             local s

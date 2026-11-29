@@ -6,6 +6,10 @@
 -- track (the tracker joins it at the loop point). This also catches songs
 -- the game plays in a particular state (e.g. transposed per level).
 --   frames: how long the scripted play runs; script(frame) -> keys held
+--   full = true: record the whole game (not the sound engine alone), from
+--     every `every` frames of the script, with no input afterwards, for at
+--     most fullSeconds - for games whose music is spread over several
+--     routines (Sky Destroyer, Micro Machines)
 
 -- Start, then play: walk right, jump and fire now and then, Start once more
 -- for games with a menu after the title
@@ -22,8 +26,9 @@ end
 return {
     ["Tiny Toon Adventures (USA).nes"] = { frames = 7200, script = explorer },
     ["Adventure Island II (USA).nes"] = { frames = 7200, script = explorer },
-    ["Sky Destroyer (Japan).nes"] = { frames = 7200, script = explorer },
-    ["Micro Machines (USA) (Unl).nes"] = { frames = 7200, script = explorer },
+    ["Sky Destroyer (Japan).nes"] = { frames = 7200, script = explorer, full = true, every = 300, fullSeconds = 120 },
+    -- the title music loops slowly: record the untouched title screen long
+    ["Micro Machines (USA) (Unl).nes"] = { frames = 60, script = function() return {} end, full = true, every = 60, fullSeconds = 400 },
     ["BattleCity (World) (Ja) (Namcot Collection, Namco Museum Archives Vol 2).nes"] = { frames = 7200, script = explorer },
     ["Super Robin Hood (Asia) (En) (Unl).nes"] = { frames = 7200, script = explorer },
 }
