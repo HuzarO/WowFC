@@ -123,7 +123,8 @@ local function recordFull(romData, cfg, song)
     nes._smb1HackEnabled = false
     nes:start()
     local names = { "A", "B", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT" }
-    local script = cfg.loops.script
+    local cap = song.capture or cfg.loops
+    local script = cap.script
     for f = 1, song.fullFrom do
         local k = script(f) or {}
         for _, n in ipairs(names) do nes:setButtonState(1, Controller["BUTTON_" .. n], k[n] and true or false) end
@@ -142,7 +143,7 @@ local function recordFull(romData, cfg, song)
             cyc[#cyc + 1] = cpu._cpuCycleBase
         end
     end)(apu.tick)
-    local maxFrames = math.floor((cfg.loops.fullSeconds or 120) * 60)
+    local maxFrames = math.floor((cap.fullSeconds or 120) * 60)
     for f = 1, maxFrames do
         nes:frame()
         if f % 600 == 0 then
@@ -464,10 +465,13 @@ for romName, cfg in pairs(CONFIG) do
             print(string.format("  NSF %s: %d tracks, init $%04X, play $%04X%s", cfg.nsfPath:match("[^/]+$"), nsf.songs,
                 nsf.init, nsf.play, nsf.banks and ", banked" or ""))
         end
-        if cfg.loops and cfg.loops.full then
-            -- whole-game recordings from every `every` frames of the script
-            for k = cfg.loops.every or 300, cfg.loops.frames, cfg.loops.every or 300 do
-                cfg.songs[#cfg.songs + 1] = { fullFrom = k, loopOnly = true, name = string.format("Game %05d", k) }
+        if cfg.loops and (cfg.loops.full or cfg.loops.captures) then
+            -- whole-game recordings from every `every` frames of each script
+            for ci, cap in ipairs(cfg.loops.captures or { cfg.loops }) do
+                for k = cap.from or cap.every or 300, cap.frames, cap.every or 300 do
+                    cfg.songs[#cfg.songs + 1] = { fullFrom = k, capture = cap, loopOnly = true,
+                        name = string.format("Game %d/%05d", ci, k) }
+                end
             end
         elseif cfg.loops then
             local t0 = os.clock()
