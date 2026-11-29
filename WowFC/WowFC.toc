@@ -51,3 +51,4 @@ Keybinding.lua
 
 # Main
 WowFC.lua
+Jukebox.lua

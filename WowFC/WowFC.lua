@@ -95,6 +95,8 @@ function addon:OnInitialize()
     WowFCDB = WowFCDB or {}
     if WowFCDB.soundEnabled == nil then WowFCDB.soundEnabled = true end
     -- sound CVars left changed by a crash / forced quit while a game was running
+    -- zone music switched off by the jukebox when WoW crashed / reloaded
+    if _G.WowFC_Jukebox then _G.WowFC_Jukebox.RestoreAfterCrash() end
     if WowFCDB.savedSoundCVars or WowFCDB.savedGfxCVars or WowFCDB.savedLowLatency then
         self:RestoreWoWSound()
     end
@@ -108,6 +110,10 @@ function addon:OnInitialize()
     SLASH_WowFC3 = "/WowFC"
     SlashCmdList["WowFC"] = function(msg)
         msg = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if msg == "jukebox" then
+            if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Toggle() end
+            return
+        end
         if msg == "soundprobe" then
             -- (before "sound", which would take it)
             self:SoundProbe()
@@ -869,7 +875,16 @@ function addon:ShowROMLoader()
     -- 关闭按钮
     local closeBtn = CreateFrame("Button", nil, ROMSelectorFrame, "UIPanelButtonTemplate")
     closeBtn:SetSize(80, 22)
-    closeBtn:SetPoint("BOTTOM", ROMSelectorFrame, "BOTTOM", 0, 15)
+    closeBtn:SetPoint("BOTTOM", ROMSelectorFrame, "BOTTOM", 45, 15)
+
+    -- music of the games without playing them (Jukebox.lua)
+    local jukeBtn = CreateFrame("Button", nil, ROMSelectorFrame, "UIPanelButtonTemplate")
+    jukeBtn:SetSize(80, 22)
+    jukeBtn:SetPoint("RIGHT", closeBtn, "LEFT", -10, 0)
+    jukeBtn:SetText(L["BTN_JUKEBOX"] or "Jukebox")
+    jukeBtn:SetScript("OnClick", function()
+        if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Show() end
+    end)
     closeBtn:SetText(L["BTN_CLOSE"] or "Close")
     closeBtn:SetScript("OnClick", function()
         ROMSelectorFrame:Hide()
@@ -1064,6 +1079,11 @@ function addon:RenderDebugFrame()
 end
 
 -- 开始/暂停
+-- true while a game runs in the emulator (Jukebox pauses it before playing)
+function addon:IsGameRunning()
+    return isRunning and true or false
+end
+
 function addon:PauseGame()
     if not isRunning then
         self:RestoreWoWSound()
@@ -1117,6 +1137,8 @@ end
 -- 配合固定时间步进(fixed timestep)既不会让 NES 跑太快,也能在 WoW 高帧率时追帧。
 function addon:StartGameLoop()
     self:StopGameLoop()
+    -- the jukebox restores WoW's music setting before the game saves it
+    if _G.WowFC_Jukebox then _G.WowFC_Jukebox:Stop() end
 
     nes:start()
     self:MuteWoWSound()
@@ -1482,6 +1504,7 @@ function addon:ShowHelp()
     print("  |cffffff00/fc latency|r  WoW settings that add input lag")
     print("  |cffffff00/fc music <on|off>|r  Pre-rendered lossless music (where generated)")
     print("  |cffffff00/fc music loop <native|clock>|r  How music loops (native = gapless, test)")
+    print("  |cffffff00/fc jukebox|r  Listen to the games' music without playing")
 end
 
 -- 事件注册
